@@ -37,7 +37,7 @@ import webbrowser
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urljoin
 
 TOOL_NAME = "VisualReview"
@@ -57,6 +57,59 @@ MAX_FULL_HEIGHT = 16000  # px; longer pages are cut off so the annotator stays u
 LOAD_TIMEOUT = 30  # s to wait for a page's load event before shooting it anyway
 CHROME_HANDED_OFF = 21  # Chrome's exit code when it passed its arguments to an instance already using the profile
 QUIT_KEYS = "Cmd+Q" if sys.platform == "darwin" else "Ctrl+Shift+Q"
+MAX_ELEMENTS = 5000  # per page, in elements.json
+MAX_TARGETS = 3  # elements listed per mark in feedback.json
+
+# Runs in the page before the shot. Lists visible elements with their box in document pixels and
+# a short CSS selector anchored on an id or data-testid where there is one; class names that look
+# generated (hashes, CSS-in-JS prefixes) are left out so the selector can be found in the source.
+ELEMENTS_JS = r"""
+(() => {
+  const skip = new Set(['script', 'style', 'meta', 'link', 'noscript', 'template', 'br']);
+  // BEM names (card__title) stay; CSS-module names (Card_title__a1B2c) carry a hash with a digit.
+  const stable = c => !/\d{3,}|^css-|^sc-|^jsx-|__[\w-]*\d/.test(c);
+  const sameTagIndex = node => {  // 1-based :nth-of-type index, 0 when the tag is unique among siblings
+    let before = 0, after = false;
+    for (let s = node.previousElementSibling; s; s = s.previousElementSibling) if (s.tagName === node.tagName) before++;
+    for (let s = node.nextElementSibling; s && !after; s = s.nextElementSibling) after = s.tagName === node.tagName;
+    return before || after ? before + 1 : 0;
+  };
+  const attr = (el, name) => el.getAttribute(name) || '';
+  const quote = v => '"' + v.replace(/["\\]/g, '\\$&') + '"';
+  function selector(el) {
+    const parts = [];
+    for (let node = el; node && node.nodeType === 1 && parts.length < 5; node = node.parentElement) {
+      if (node.id) { parts.unshift('#' + CSS.escape(node.id)); break; }
+      const testId = attr(node, 'data-testid');
+      if (testId) { parts.unshift('[data-testid=' + quote(testId) + ']'); break; }
+      let part = node.tagName.toLowerCase();
+      const classes = [...node.classList].filter(stable).slice(0, 2);
+      if (classes.length) part += '.' + classes.map(c => CSS.escape(c)).join('.');
+      const index = sameTagIndex(node);
+      if (index) part += ':nth-of-type(' + index + ')';
+      parts.unshift(part);
+      if (node === document.body) break;
+    }
+    return parts.join(' > ');
+  }
+  const elements = [];
+  for (const el of document.body ? document.body.querySelectorAll('*') : []) {
+    const tag = el.tagName.toLowerCase();
+    if (skip.has(tag)) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) continue;
+    // Also hides children of an opacity:0 or visibility:hidden ancestor (a closed menu).
+    if (el.checkVisibility && !el.checkVisibility({opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true})) continue;
+    const raw = (el.innerText || '') || attr(el, 'aria-label') || attr(el, 'alt') || attr(el, 'placeholder') || attr(el, 'title');
+    // Cut by character (Array.from), not UTF-16 unit, so an emoji is never split in half.
+    const text = Array.from(raw.slice(0, 400).trim().replace(/\s+/g, ' ')).slice(0, 80).join('');
+    elements.push({tag, selector: selector(el), text,
+                   rect: {x: r.left + scrollX, y: r.top + scrollY, w: r.width, h: r.height}});
+    if (elements.length >= 20000) return {scroll: {x: scrollX, y: scrollY}, elements, truncated: true};
+  }
+  return {scroll: {x: scrollX, y: scrollY}, elements, truncated: false};
+})()
+"""
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 DATA_URL_PREFIX = "data:image/png;base64,"
 EXIT_OK, EXIT_ERROR, EXIT_TIMEOUT = 0, 1, 2
@@ -152,11 +205,13 @@ def _decode_png(data_url: Any, field: str) -> bytes | None:
     return data
 
 
-def build_feedback(pages_doc: dict[str, Any], payload: Any, now: str | None = None) -> tuple[dict[str, Any], dict[str, bytes]]:
+def build_feedback(pages_doc: dict[str, Any], payload: Any, now: str | None = None,
+                   elements_for: Callable[[dict[str, Any]], list[dict[str, Any]]] | None = None) -> tuple[dict[str, Any], dict[str, bytes]]:
     """Validate what the annotator posted and turn it into feedback.json plus annotated PNGs.
 
     Only pages that carry a comment or an annotation are listed in full; the rest go in
     untouched_pages by id, so the agent does not load images nobody commented on.
+    With `elements_for` (page -> its element map), each mark gets the page elements it points at.
     """
     if not isinstance(payload, dict):
         raise ReviewError("feedback must be a JSON object")
@@ -183,6 +238,10 @@ def build_feedback(pages_doc: dict[str, Any], payload: Any, now: str | None = No
         if not notes and not page_comment:
             continue
         page = known[page_id]
+        elements = elements_for(page) if elements_for and notes else []
+        if elements:
+            for note in notes:
+                note["targets"] = match_elements(note, elements)
         entry = {
             "id": page_id,
             "name": page["name"],
@@ -234,6 +293,69 @@ def merge_pages(existing: dict[str, Any] | None, captured: list[dict[str, Any]],
     if len(doc["pages"]) > MAX_PAGES:
         raise ReviewError(f"a review holds at most {MAX_PAGES} pages")
     return doc
+
+
+# ---------------------------------------------------------------- element map
+
+
+def _area(r: dict[str, float]) -> float:
+    return r["w"] * r["h"]
+
+
+def _overlap(a: dict[str, float], b: dict[str, float]) -> float:
+    w = min(a["x"] + a["w"], b["x"] + b["w"]) - max(a["x"], b["x"])
+    h = min(a["y"] + a["h"], b["y"] + b["h"]) - max(a["y"], b["y"])
+    return max(0.0, w) * max(0.0, h)
+
+
+def _clean(value: Any) -> str:
+    """Page text as valid UTF-8: a lone surrogate (half an emoji) would make JSON writing fail."""
+    return str(value).encode("utf-8", "replace").decode("utf-8")
+
+
+def shot_elements(found: Any, offset: tuple[float, float], shot: tuple[int, int]) -> list[dict[str, Any]]:
+    """Turn what ELEMENTS_JS returned into elements in screenshot pixels, keeping those inside the shot."""
+    if not isinstance(found, list):
+        return []
+    ox, oy = offset
+    frame = {"x": 0.0, "y": 0.0, "w": float(shot[0]), "h": float(shot[1])}
+    out: list[dict[str, Any]] = []
+    for item in found:
+        try:
+            r = item["rect"]
+            rect = {"x": round(float(r["x"]) - ox, 1), "y": round(float(r["y"]) - oy, 1),
+                    "w": round(float(r["w"]), 1), "h": round(float(r["h"]), 1)}
+            entry = {"selector": _clean(item["selector"]), "tag": _clean(item["tag"]), "text": _clean(item.get("text", "")), "rect": rect}
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        if all(math.isfinite(v) for v in rect.values()) and _overlap(rect, frame) > 0:
+            out.append(entry)
+            if len(out) >= MAX_ELEMENTS:
+                break
+    return out
+
+
+def match_elements(note: dict[str, Any], elements: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Up to MAX_TARGETS page elements a mark points at, best first.
+
+    point: the smallest elements that contain the spot. box and move (its starting box): the
+    elements whose box best matches the mark's (intersection over union of at least 0.1).
+    """
+    r = note["rect"]
+    if note["type"] == "point":
+        hits = [e for e in elements
+                if e["rect"]["x"] <= r["x"] <= e["rect"]["x"] + e["rect"]["w"]
+                and e["rect"]["y"] <= r["y"] <= e["rect"]["y"] + e["rect"]["h"]]
+        ranked = sorted(hits, key=lambda e: _area(e["rect"]))
+    else:
+        scored = []
+        for e in elements:
+            inter = _overlap(r, e["rect"])
+            union = _area(r) + _area(e["rect"]) - inter
+            if inter > 0 and union > 0 and inter / union >= 0.1:
+                scored.append((inter / union, e))
+        ranked = [e for _, e in sorted(scored, key=lambda t: (-t[0], _area(t[1]["rect"])))]
+    return ranked[:MAX_TARGETS]
 
 
 # ---------------------------------------------------------------- capture
@@ -430,8 +552,24 @@ def full_page_height(metrics: dict[str, Any], viewport_height: int) -> int:
     return max(viewport_height, min(height, MAX_FULL_HEIGHT))
 
 
-def screenshot(tools: DevTools, url: str, out: Path, size: tuple[int, int], wait_ms: int, full_page: bool) -> None:
-    """Load `url` in the page at the given viewport and write a PNG to `out` (a fresh staging path)."""
+def page_elements(tools: DevTools, url: str) -> tuple[Any, tuple[float, float]]:
+    """Run ELEMENTS_JS; returns (raw elements, scroll offset). A page that breaks it gets no element map."""
+    try:
+        reply = tools.call("Runtime.evaluate", timeout=30, expression=ELEMENTS_JS, returnByValue=True)
+        if "exceptionDetails" in reply:
+            raise ReviewError(reply["exceptionDetails"].get("text", "script error"))
+        value = reply["result"]["value"]
+        if value.get("truncated"):
+            print(f"warning: {url} has too many elements; the element map covers only the first 20000", file=sys.stderr)
+        return value["elements"], (float(value["scroll"]["x"]), float(value["scroll"]["y"]))
+    except (ReviewError, KeyError, TypeError, ValueError) as exc:
+        print(f"warning: no element map for {url}: {exc}", file=sys.stderr)
+        return [], (0.0, 0.0)
+
+
+def screenshot(tools: DevTools, url: str, out: Path, size: tuple[int, int], wait_ms: int, full_page: bool) -> list[dict[str, Any]]:
+    """Load `url` in the page at the given viewport, write a PNG to `out` (a fresh staging path)
+    and return the page's visible elements in screenshot pixels."""
     width, height = size
     tools.call("Emulation.setDeviceMetricsOverride", width=width, height=height, deviceScaleFactor=1, mobile=False)
     tools.events.clear()
@@ -444,13 +582,19 @@ def screenshot(tools: DevTools, url: str, out: Path, size: tuple[int, int], wait
         # One stuck resource should not cost the review: shoot what has rendered so far.
         print(f"warning: {url} did not finish loading within {LOAD_TIMEOUT}s; shooting it as it is", file=sys.stderr)
     time.sleep(wait_ms / 1000)
+    found, scroll = page_elements(tools, url)
     params: dict[str, Any] = {"format": "png"}
     if full_page:
         shot_height = full_page_height(tools.call("Page.getLayoutMetrics"), height)
         params.update(captureBeyondViewport=True, clip={"x": 0, "y": 0, "width": width, "height": shot_height, "scale": 1})
     data = base64.b64decode(tools.call("Page.captureScreenshot", timeout=120, **params)["data"])
-    png_size(data)
+    shot = png_size(data)
     out.write_bytes(data)
+    # A full-page shot starts at the top of the document; a viewport shot shows what is scrolled into view.
+    elements = shot_elements(found, (0.0, 0.0) if full_page else scroll, shot)
+    if len(elements) >= MAX_ELEMENTS:
+        print(f"warning: element map for {url} stops at {MAX_ELEMENTS} elements; marks lower down may get no targets", file=sys.stderr)
+    return elements
 
 
 def load_json(path: Path) -> dict[str, Any] | None:
@@ -513,12 +657,21 @@ def cmd_capture(args: argparse.Namespace) -> int:
             image = f"{page_id}.png"
             print(f"capture {url} -> {image}", file=sys.stderr)
             shot = Path(staging) / image
-            screenshot(tools, url, shot, size, args.wait, args.full_page)
+            elements = screenshot(tools, url, shot, size, args.wait, args.full_page)
             width, height = png_size(shot.read_bytes())
-            captured.append({"id": page_id, "name": route, "url": url, "image": image, "width": width, "height": height})
+            page = {"id": page_id, "name": route, "url": url, "image": image, "width": width, "height": height}
+            if elements:
+                page["elements"] = f"{page_id}.elements.json"
+                write_json(Path(staging) / page["elements"], {"page": page_id, "elements": elements})
+            captured.append(page)
         doc = merge_pages(existing, captured, base_url, size)
         for page in captured:
             (Path(staging) / page["image"]).replace(out_dir / page["image"])
+            elements_file = out_dir / f"{page['id']}.elements.json"
+            if "elements" in page:
+                (Path(staging) / page["elements"]).replace(elements_file)
+            else:
+                elements_file.unlink(missing_ok=True)  # describes the old shot
             (out_dir / f"{page['id']}.annotated.png").unlink(missing_ok=True)  # marks drawn on the old shot
 
     previous = out_dir / FEEDBACK_FILE
@@ -600,6 +753,18 @@ class ReviewHandler(BaseHTTPRequestHandler):
             raise ReviewError(f"no {PAGES_FILE} in {self.server.review_dir}; run capture first")
         return doc
 
+    def _elements(self, page: dict[str, Any]) -> list[dict[str, Any]]:
+        """The page's element map, or [] when it has none or the file is unreadable (marks still save)."""
+        name = page.get("elements")
+        if name != f"{page['id']}.elements.json":  # only the file capture wrote for this page
+            return []
+        try:
+            doc = load_json(self.server.review_dir / name)
+        except ReviewError:
+            return []
+        # Re-check the shape: the file sits in the review folder and may have been edited.
+        return shot_elements((doc or {}).get("elements"), (0.0, 0.0), (page["width"], page["height"]))
+
     def do_GET(self) -> None:
         if not self._host_ok():
             self._json(403, {"error": "forbidden host"})
@@ -643,7 +808,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
             return
         try:
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
-            feedback, images = build_feedback(self._pages(), payload)
+            feedback, images = build_feedback(self._pages(), payload, elements_for=self._elements)
             for name, data in images.items():
                 (self.server.review_dir / name).write_bytes(data)
             path = self.server.review_dir / FEEDBACK_FILE

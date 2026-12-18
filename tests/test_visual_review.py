@@ -309,6 +309,64 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual((self.folder / "p").stat().st_mode & 0o777, 0o700)
 
 
+def element(selector: str, x: float, y: float, w: float, h: float) -> dict:
+    return {"selector": selector, "tag": "div", "text": selector, "rect": {"x": x, "y": y, "w": w, "h": h}}
+
+
+PAGE_ELEMENTS = [
+    element("main", 0, 0, 1000, 800),
+    element("#card", 100, 100, 400, 300),
+    element("#card > button", 120, 340, 100, 40),
+    element("#sidebar", 600, 0, 300, 800),
+]
+
+
+class ElementMapTests(unittest.TestCase):
+    def test_point_picks_the_smallest_elements_under_it(self):
+        note = {"type": "point", "rect": {"x": 150, "y": 360, "w": 0, "h": 0}}
+        self.assertEqual([e["selector"] for e in vr.match_elements(note, PAGE_ELEMENTS)],
+                         ["#card > button", "#card", "main"])
+
+    def test_box_picks_the_best_matching_element(self):
+        note = {"type": "box", "rect": {"x": 95, "y": 90, "w": 410, "h": 320}}
+        self.assertEqual(vr.match_elements(note, PAGE_ELEMENTS)[0]["selector"], "#card")
+
+    def test_move_matches_on_its_starting_box_and_misses_give_nothing(self):
+        note = {"type": "move", "rect": {"x": 600, "y": 0, "w": 300, "h": 800}, "to": {"x": 0, "y": 0, "w": 300, "h": 800}}
+        self.assertEqual(vr.match_elements(note, PAGE_ELEMENTS)[0]["selector"], "#sidebar")
+        far = {"type": "box", "rect": {"x": 5000, "y": 5000, "w": 10, "h": 10}}
+        self.assertEqual(vr.match_elements(far, PAGE_ELEMENTS), [])
+
+    def test_shot_elements_shifts_by_scroll_and_drops_bad_or_offscreen_items(self):
+        found = [
+            element("#seen", 10, 1010, 50, 50),
+            element("#above", 10, 100, 50, 50),
+            {"selector": "#broken"},
+            element("#nan", float("nan"), 1000, 5, 5),
+        ]
+        kept = vr.shot_elements(found, (0, 1000), (800, 600))
+        self.assertEqual([e["selector"] for e in kept], ["#seen"])
+        self.assertEqual(kept[0]["rect"], {"x": 10, "y": 10, "w": 50, "h": 50})
+        self.assertEqual(vr.shot_elements("not a list", (0, 0), (10, 10)), [])
+
+    def test_shot_elements_survives_half_emoji_and_huge_numbers(self):
+        found = [dict(element("#emoji", 0, 0, 5, 5), text="ab\ud83d"),
+                 {"selector": "#huge", "tag": "div", "rect": {"x": 10 ** 400, "y": 0, "w": 1, "h": 1}}]
+        kept = vr.shot_elements(found, (0, 0), (10, 10))
+        self.assertEqual([e["selector"] for e in kept], ["#emoji"])
+        json.dumps(kept, ensure_ascii=False).encode("utf-8")  # must not raise
+
+    def test_feedback_lists_targets_per_mark(self):
+        payload = {"pages": [{"id": "home", "annotations": [
+            {"type": "point", "rect": {"x": 150, "y": 360, "w": 0, "h": 0}, "comment": "make it red"}]}]}
+        feedback, _ = vr.build_feedback(pages_doc(), payload, now="t", elements_for=lambda page: PAGE_ELEMENTS)
+        targets = feedback["pages"][0]["annotations"][0]["targets"]
+        self.assertEqual(targets[0]["selector"], "#card > button")
+        self.assertLessEqual(len(targets), vr.MAX_TARGETS)
+        plain, _ = vr.build_feedback(pages_doc(), payload, now="t")
+        self.assertNotIn("targets", plain["pages"][0]["annotations"][0])
+
+
 class FullPageTests(unittest.TestCase):
     def test_height_is_clamped(self):
         self.assertEqual(vr.full_page_height({"cssContentSize": {"height": 3348.4}}, 800), 3349)
@@ -320,7 +378,10 @@ class ServerRoundTripTests(unittest.TestCase):
     def test_submit_writes_feedback_and_stops(self):
         with tempfile.TemporaryDirectory() as tmp:
             review = Path(tmp)
-            vr.write_json(review / vr.PAGES_FILE, pages_doc())
+            doc = pages_doc()
+            doc["pages"][0]["elements"] = "home.elements.json"
+            vr.write_json(review / vr.PAGES_FILE, doc)
+            vr.write_json(review / "home.elements.json", {"page": "home", "elements": [element("#title", 0, 0, 3, 2)]})
             (review / "home.png").write_bytes(tiny_png())
             (review / "settings.png").write_bytes(tiny_png())
             server = vr.ReviewServer(("127.0.0.1", 0), review)
@@ -334,7 +395,8 @@ class ServerRoundTripTests(unittest.TestCase):
                     urllib.request.urlopen(base + "/img/..%2Fpages.json")
                 self.assertEqual(ctx.exception.code, 404)
                 ctx.exception.close()
-                body = json.dumps({"pages": [{"id": "home", "page_comment": "bigger title", "annotations": []}]}).encode()
+                body = json.dumps({"pages": [{"id": "home", "page_comment": "bigger title", "annotations": [
+                    {"type": "point", "rect": {"x": 1, "y": 1, "w": 0, "h": 0}, "comment": "this"}]}]}).encode()
                 forged = [
                     {"Content-Type": "text/plain"},
                     {"Content-Type": "application/json", "Origin": "https://evil.example"},
@@ -352,6 +414,7 @@ class ServerRoundTripTests(unittest.TestCase):
                 self.assertTrue(server.done.is_set())
                 saved = json.loads((review / vr.FEEDBACK_FILE).read_text())
                 self.assertEqual(saved["pages"][0]["page_comment"], "bigger title")
+                self.assertEqual(saved["pages"][0]["annotations"][0]["targets"][0]["selector"], "#title")
             finally:
                 server.shutdown()
                 server.server_close()

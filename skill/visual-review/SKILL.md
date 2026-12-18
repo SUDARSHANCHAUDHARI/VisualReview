@@ -17,10 +17,11 @@ Set `VR` to its full path, e.g. `~/SUDARSHAN_CODE/sudarshan_repos/Tools/VisualRe
 
 ```bash
 python3 "$VR" capture --dir .visual-review --base-url http://localhost:3000 \
-  --route / --route /settings [--size 390x844] [--wait 5000]
+  --route / --route /settings [--size 390x844] [--full-page] [--wait 5000]
 ```
 
-Raise `--wait` if a page needs longer to render. Check that `.visual-review/` is git-ignored
+Use `--full-page` when the user needs to review content below the first screen. `--wait` is
+the time after the page's load event (default 1500 ms); raise it if a page renders late. Check that `.visual-review/` is git-ignored
 (add it to `.git/info/exclude` if not, so tracked files stay untouched).
 
 ## 2. Wait for the user

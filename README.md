@@ -13,10 +13,7 @@ Telling an AI "move the second card next to the first one and make the button bl
 
 ## Screenshot
 
-<!-- Add a screenshot at docs/screenshot.png, then uncomment:
-<p align="center"><img src="docs/screenshot.png" alt="VisualReview screenshot" width="640"></p>
--->
-_Screenshot coming soon._
+<p align="center"><img src="docs/screenshot.png" alt="VisualReview annotator with a box, a point and a move mark on a sample page" width="640"></p>
 
 ## Installation
 

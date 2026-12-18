@@ -445,6 +445,82 @@ class DraftServerTests(unittest.TestCase):
         self.assertEqual(self.get()["set_comment"], "ok")
 
 
+PREVIOUS = {"round": 1, "image": "home.prev.png", "width": 3, "height": 2, "annotations": [
+    {"n": 1, "type": "box", "rect": {"x": 0, "y": 0, "w": 2, "h": 2}, "comment": "make it blue"},
+    {"n": 2, "type": "point", "rect": {"x": 1, "y": 1, "w": 0, "h": 0}, "comment": "bigger"},
+]}
+
+
+class BeforeAfterTests(unittest.TestCase):
+    def test_verdicts_are_listed_with_last_rounds_comments(self):
+        payload = {"pages": [{"id": "home", "previous_results": [{"n": 2, "status": "not_fixed"}, {"n": 1, "status": "fixed"}]}]}
+        feedback, _ = vr.build_feedback(pages_doc(), payload, now="t", previous_for=lambda page: PREVIOUS)
+        self.assertEqual(feedback["pages"][0]["previous_round"], {"round": 1, "results": [
+            {"n": 1, "type": "box", "rect": {"x": 0, "y": 0, "w": 2, "h": 2}, "comment": "make it blue", "status": "fixed"},
+            {"n": 2, "type": "point", "rect": {"x": 1, "y": 1, "w": 0, "h": 0}, "comment": "bigger", "status": "not_fixed"},
+        ]})
+        self.assertEqual(feedback["untouched_pages"], ["settings"], "a page with only verdicts counts as reviewed")
+
+    def test_bad_verdicts_are_refused(self):
+        def build(results, previous=PREVIOUS):
+            vr.build_feedback(pages_doc(), {"pages": [{"id": "home", "previous_results": results}]},
+                              now="t", previous_for=lambda page: previous)
+        for results in ([{"n": 3, "status": "fixed"}], [{"n": 1, "status": "maybe"}], [{"n": True, "status": "fixed"}], "fixed"):
+            with self.assertRaises(vr.ReviewError, msg=results):
+                build(results)
+        with self.assertRaises(vr.ReviewError):  # no previous round for this page
+            build([{"n": 1, "status": "fixed"}], previous=None)
+
+    def test_draft_keeps_verdicts(self):
+        draft = vr.build_draft(pages_doc(), {"pages": [{"id": "home", "previous_results": [{"n": 1, "status": "fixed"}]}]})
+        self.assertEqual(draft["pages"][0]["previous_results"], [{"n": 1, "status": "fixed"}])
+
+    def test_previous_is_the_latest_review_of_the_current_shot(self):
+        reviews = {1: {"pages": [{"id": "home"}, {"id": "settings"}]}, 3: {"pages": [{"id": "settings"}]}}
+        feedback_of = reviews.get
+        # settings shot in round 1, on screen through round 4: its newest review is round 3
+        self.assertEqual(vr.choose_previous("settings", 1, 4, feedback_of), 3)
+        # home shot in round 2 and never reviewed since: no new previous (the older one is kept)
+        self.assertIsNone(vr.choose_previous("home", 2, 4, feedback_of))
+        # a review older than the shot belongs to an older shot
+        self.assertIsNone(vr.choose_previous("home", 2, 2, feedback_of))
+        self.assertEqual(vr.choose_previous("home", 1, 1, feedback_of), 1)
+
+    def test_round_numbers_from_an_edited_file_are_checked(self):
+        for bad in (float("inf"), float("nan"), -3, 0, True, "2", None):
+            self.assertEqual(vr._round_number(bad, 7), 7, msg=bad)
+        self.assertEqual(vr._round_number(4, 7), 4)
+
+    def test_recaptured_pages_record_their_round(self):
+        first = vr.merge_pages(None, [{"id": "home", "image": "home.png"}], "http://x", (800, 600))
+        second = vr.merge_pages(first, [{"id": "home", "image": "home.png"}], "http://x", (800, 600))
+        self.assertEqual(first["pages"][0]["round"], 1)
+        self.assertEqual(second["pages"][0]["round"], 2)
+
+    def test_server_serves_last_round_and_its_shot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            review = Path(tmp)
+            doc = pages_doc()
+            doc["pages"][0]["previous"] = {"image": "home.prev.png", "round": 1, "width": 3, "height": 2}
+            doc["pages"][1]["previous"] = {"image": "../pages.json", "round": 1, "width": 3, "height": 2}
+            vr.write_json(review / vr.PAGES_FILE, doc)
+            (review / "home.prev.png").write_bytes(tiny_png())
+            vr.write_json(review / "feedback-round-1.json", {"pages": [{"id": "home", "annotations": PREVIOUS["annotations"]}]})
+            server = vr.ReviewServer(("127.0.0.1", 0), review)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{server.server_address[1]}"
+            try:
+                with urllib.request.urlopen(base + "/api/previous") as res:
+                    found = json.load(res)
+                self.assertEqual(list(found), ["home"], "a previous image outside the page's own name is ignored")
+                self.assertEqual([n["comment"] for n in found["home"]["annotations"]], ["make it blue", "bigger"])
+                with urllib.request.urlopen(base + "/img/home.prev.png") as res:
+                    self.assertEqual(res.read(), tiny_png())
+            finally:
+                server.shutdown()
+                server.server_close()
+
+
 class FullPageTests(unittest.TestCase):
     def test_height_is_clamped(self):
         self.assertEqual(vr.full_page_height({"cssContentSize": {"height": 3348.4}}, 800), 3349)

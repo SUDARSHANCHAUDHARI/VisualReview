@@ -1,0 +1,461 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VisualReview</title>
+<style>
+  :root {
+    --bg: #f4f5f7; --panel: #ffffff; --line: #dfe2e7; --text: #1d2430; --muted: #687385;
+    --accent: #2f6fed; --accent-soft: #e6eefe; --mark: #e5484d; --move: #12a150; --hole: rgba(255,255,255,0.72);
+    --radius: 8px; --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; font: 14px/1.4 var(--font); color: var(--text); background: var(--bg); }
+  .app { display: grid; grid-template-columns: 200px 1fr 320px; grid-template-rows: 52px 1fr; height: 100%; }
+  header { grid-column: 1 / -1; display: flex; align-items: center; gap: 12px; padding: 0 16px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 15px; margin: 0 12px 0 0; }
+  .tools { display: flex; gap: 4px; }
+  .tools button { border: 1px solid var(--line); background: var(--panel); border-radius: var(--radius); padding: 6px 10px; cursor: pointer; font: inherit; }
+  .tools button.on { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+  .hint { color: var(--muted); font-size: 12px; margin-left: auto; }
+  .round { color: var(--muted); font-size: 12px; }
+  nav { background: var(--panel); border-right: 1px solid var(--line); overflow-y: auto; padding: 8px; }
+  nav .page { display: block; width: 100%; text-align: left; border: 1px solid transparent; background: none; border-radius: var(--radius); padding: 6px; margin-bottom: 6px; cursor: pointer; font: inherit; color: inherit; }
+  nav .page.on { border-color: var(--accent); background: var(--accent-soft); }
+  nav .page img { display: block; width: 100%; border: 1px solid var(--line); border-radius: 4px; margin-bottom: 4px; }
+  nav .page span { font-size: 12px; word-break: break-all; }
+  nav .page b { float: right; font-size: 11px; color: var(--panel); background: var(--mark); border-radius: 9px; padding: 0 6px; }
+  main { position: relative; overflow: auto; display: flex; align-items: flex-start; justify-content: center; padding: 16px; }
+  canvas { background: var(--panel); box-shadow: 0 1px 4px rgba(0,0,0,0.12); cursor: crosshair; }
+  aside { background: var(--panel); border-left: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
+  aside .scroll { flex: 1; overflow-y: auto; padding: 12px; }
+  aside h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 12px 0 6px; }
+  aside h2:first-child { margin-top: 0; }
+  .note { border: 1px solid var(--line); border-radius: var(--radius); padding: 8px; margin-bottom: 8px; }
+  .note.on { border-color: var(--accent); }
+  .note .row { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; font-size: 12px; color: var(--muted); }
+  .note .row button { margin-left: auto; border: none; background: none; color: var(--muted); cursor: pointer; font-size: 16px; line-height: 1; }
+  .tag { display: inline-block; min-width: 20px; text-align: center; color: var(--panel); border-radius: 10px; font-weight: 600; padding: 0 6px; }
+  textarea { width: 100%; min-height: 54px; resize: vertical; border: 1px solid var(--line); border-radius: 6px; padding: 6px; font: inherit; }
+  .empty { color: var(--muted); font-size: 13px; }
+  .foot { border-top: 1px solid var(--line); padding: 12px; }
+  .done { width: 100%; padding: 10px; border: none; border-radius: var(--radius); background: var(--accent); color: var(--panel); font: inherit; font-weight: 600; cursor: pointer; }
+  .done:disabled { opacity: .6; cursor: default; }
+  .status { font-size: 12px; color: var(--muted); margin-top: 8px; min-height: 16px; }
+  .status.err { color: var(--mark); }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <h1>VisualReview</h1>
+    <div class="tools" id="tools">
+      <button data-tool="select" title="Select and drag (V)">Select <kbd>V</kbd></button>
+      <button data-tool="point" title="Point comment (P)">Point <kbd>P</kbd></button>
+      <button data-tool="box" title="Box comment (R)">Box <kbd>R</kbd></button>
+      <button data-tool="move" title="Cut a region and drag it where it should go (M)">Move <kbd>M</kbd></button>
+    </div>
+    <span class="round" id="round"></span>
+    <span class="hint" id="hint"></span>
+  </header>
+  <nav id="pages"></nav>
+  <main id="stage"><canvas id="canvas"></canvas></main>
+  <aside>
+    <div class="scroll">
+      <h2>This page</h2>
+      <div id="notes"></div>
+      <textarea id="pageComment" placeholder="Comment on the whole page"></textarea>
+      <h2>Whole set</h2>
+      <textarea id="setComment" placeholder="Comment that applies to every page (shared styles, components)"></textarea>
+    </div>
+    <div class="foot">
+      <button class="done" id="done">Done: send to AI</button>
+      <div class="status" id="status"></div>
+    </div>
+  </aside>
+</div>
+<script>
+"use strict";
+const HINTS = {
+  select: "Click a mark to select it. Drag a moved region or its corner. Delete removes the selection.",
+  point: "Click the spot, then write the comment on the right.",
+  box: "Drag a box around the area, then write the comment.",
+  move: "Drag around a region to cut it, then drag it where it should go. Corner resizes, Shift keeps the ratio.",
+};
+const COLORS = { point: "--mark", box: "--mark", move: "--move" };
+const HANDLE = 10, MIN_BOX = 4;
+
+const state = { doc: null, pages: [], current: 0, tool: "box", selected: -1, images: {}, scale: 1, drag: null, sent: false };
+const $ = (id) => document.getElementById(id);
+const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+const canvas = $("canvas"), ctx = canvas.getContext("2d");
+
+function page() { return state.pages[state.current]; }
+function notes() { return page().annotations; }
+
+async function load() {
+  try {
+    const res = await fetch("/api/pages");
+    if (!res.ok) throw new Error((await res.json()).error || res.statusText);
+    state.doc = await res.json();
+    state.pages = state.doc.pages.map((p) => ({ ...p, annotations: [], page_comment: "" }));
+    if (!state.pages.length) throw new Error("No pages in this review.");
+    $("round").textContent = `Round ${state.doc.round} · ${state.pages.length} page${state.pages.length > 1 ? "s" : ""}`;
+    await Promise.all(state.pages.map((p) => new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => { state.images[p.id] = img; resolve(); };
+      img.onerror = () => reject(new Error(`Could not load ${p.image}`));
+      img.src = `/img/${encodeURIComponent(p.image)}`;
+    })));
+    setTool("box");
+    showPage(0);
+  } catch (err) {
+    setStatus(err.message, true);
+  }
+}
+
+function setStatus(text, isError) {
+  $("status").textContent = text;
+  $("status").className = "status" + (isError ? " err" : "");
+}
+
+function setTool(tool) {
+  state.tool = tool;
+  document.querySelectorAll("#tools button").forEach((b) => b.classList.toggle("on", b.dataset.tool === tool));
+  $("hint").textContent = HINTS[tool];
+  canvas.style.cursor = tool === "select" ? "default" : "crosshair";
+}
+
+function showPage(index) {
+  savePageComment();
+  state.current = index;
+  state.selected = -1;
+  $("pageComment").value = page().page_comment;
+  fitCanvas();
+  renderPages();
+  renderNotes();
+  draw();
+}
+
+function savePageComment() {
+  if (state.pages.length) page().page_comment = $("pageComment").value;
+}
+
+function fitCanvas() {
+  const p = page(), stage = $("stage");
+  const avail = Math.max(200, stage.clientWidth - 32);
+  state.scale = Math.min(1, avail / p.width);
+  canvas.width = Math.round(p.width * state.scale);
+  canvas.height = Math.round(p.height * state.scale);
+}
+
+function renderPages() {
+  const nav = $("pages");
+  nav.innerHTML = "";
+  state.pages.forEach((p, i) => {
+    const b = document.createElement("button");
+    b.className = "page" + (i === state.current ? " on" : "");
+    const count = p.annotations.length + (p.page_comment.trim() ? 1 : 0);
+    const img = document.createElement("img");
+    img.src = state.images[p.id].src;
+    img.alt = "";
+    const label = document.createElement("span");
+    label.textContent = p.name;
+    b.append(img, label);
+    if (count) { const badge = document.createElement("b"); badge.textContent = count; b.prepend(badge); }
+    b.onclick = () => showPage(i);
+    nav.append(b);
+  });
+}
+
+function renderNotes() {
+  const box = $("notes");
+  box.innerHTML = "";
+  if (!notes().length) {
+    box.innerHTML = '<p class="empty">No marks on this page yet.</p>';
+    return;
+  }
+  notes().forEach((n, i) => {
+    const card = document.createElement("div");
+    card.className = "note" + (i === state.selected ? " on" : "");
+    const row = document.createElement("div");
+    row.className = "row";
+    const tag = document.createElement("span");
+    tag.className = "tag";
+    tag.style.background = css(COLORS[n.type]);
+    tag.textContent = i + 1;
+    const kind = document.createElement("span");
+    kind.textContent = n.type === "move" ? "move region" : n.type;
+    const del = document.createElement("button");
+    del.title = "Delete";
+    del.textContent = "×";
+    del.onclick = () => removeNote(i);
+    row.append(tag, kind, del);
+    const text = document.createElement("textarea");
+    text.value = n.comment;
+    text.placeholder = n.type === "move" ? "Optional: why it should move" : "What should change here?";
+    text.oninput = () => { n.comment = text.value; };
+    text.onfocus = () => { state.selected = i; draw(); markSelectedCard(); };
+    card.append(row, text);
+    card.dataset.index = i;
+    box.append(card);
+  });
+}
+
+function markSelectedCard() {
+  document.querySelectorAll("#notes .note").forEach((c) => c.classList.toggle("on", Number(c.dataset.index) === state.selected));
+}
+
+function focusNote(i) {
+  const card = document.querySelector(`#notes .note[data-index="${i}"] textarea`);
+  if (card) card.focus();
+}
+
+function removeNote(i) {
+  state.drag = null;
+  notes().splice(i, 1);
+  state.selected = -1;
+  renderNotes();
+  renderPages();
+  draw();
+}
+
+// ------------------------------------------------------------ drawing
+
+function paint(c, scale, img, list, selected) {
+  c.save();
+  c.scale(scale, scale);
+  c.drawImage(img, 0, 0);
+  const lw = 2 / scale;
+  const hole = css("--hole");
+  list.forEach((n) => {
+    if (n.type !== "move") return;
+    const r = n.rect;
+    c.fillStyle = hole;
+    c.fillRect(r.x, r.y, r.w, r.h);
+  });
+  list.forEach((n, i) => {
+    const color = css(COLORS[n.type]);
+    const r = n.rect;
+    c.lineWidth = lw * (i === selected ? 1.75 : 1);
+    c.strokeStyle = color;
+    if (n.type === "point") {
+      c.beginPath();
+      c.arc(r.x, r.y, 7 / scale, 0, Math.PI * 2);
+      c.fillStyle = color;
+      c.fill();
+    } else if (n.type === "box") {
+      c.strokeRect(r.x, r.y, r.w, r.h);
+    } else {
+      const t = n.to;
+      c.setLineDash([6 / scale, 4 / scale]);
+      c.strokeRect(r.x, r.y, r.w, r.h);
+      c.setLineDash([]);
+      c.beginPath();
+      c.moveTo(r.x + r.w / 2, r.y + r.h / 2);
+      c.lineTo(t.x + t.w / 2, t.y + t.h / 2);
+      c.stroke();
+      c.drawImage(img, r.x, r.y, r.w, r.h, t.x, t.y, t.w, t.h);
+      c.strokeRect(t.x, t.y, t.w, t.h);
+      if (i === selected) {
+        c.fillStyle = color;
+        c.fillRect(t.x + t.w - HANDLE / scale, t.y + t.h - HANDLE / scale, HANDLE / scale, HANDLE / scale);
+      }
+    }
+    const anchor = n.type === "move" ? n.to : r;
+    const label = String(i + 1);
+    c.font = `600 ${12 / scale}px ${css("--font")}`;
+    const w = c.measureText(label).width + 10 / scale, h = 16 / scale;
+    const lx = anchor.x + (n.type === "point" ? 8 / scale : 0), ly = anchor.y - h - (n.type === "point" ? 2 / scale : 0);
+    c.fillStyle = color;
+    c.fillRect(lx, Math.max(0, ly), w, h);
+    c.fillStyle = css("--panel");
+    c.fillText(label, lx + 5 / scale, Math.max(0, ly) + 12 / scale);
+  });
+  c.restore();
+}
+
+function draw() {
+  const p = page();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  paint(ctx, state.scale, state.images[p.id], notes(), state.selected);
+  const d = state.drag;
+  if (d && d.kind === "new") {
+    const r = normRect(d.start, d.now);
+    ctx.save();
+    ctx.scale(state.scale, state.scale);
+    ctx.setLineDash([5 / state.scale, 3 / state.scale]);
+    ctx.lineWidth = 2 / state.scale;
+    ctx.strokeStyle = css(state.tool === "move" ? "--move" : "--mark");
+    ctx.strokeRect(r.x, r.y, r.w, r.h);
+    ctx.restore();
+  }
+}
+
+// ------------------------------------------------------------ pointer
+
+function toImage(ev) {
+  const b = canvas.getBoundingClientRect();
+  const p = page();
+  return {
+    x: clamp((ev.clientX - b.left) / state.scale, 0, p.width),
+    y: clamp((ev.clientY - b.top) / state.scale, 0, p.height),
+  };
+}
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const round1 = (v) => Math.round(v * 10) / 10;
+function normRect(a, b) {
+  return { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: Math.abs(a.x - b.x), h: Math.abs(a.y - b.y) };
+}
+const inside = (pt, r) => pt.x >= r.x && pt.x <= r.x + r.w && pt.y >= r.y && pt.y <= r.y + r.h;
+
+function hitTest(pt) {
+  const tol = 8 / state.scale;
+  for (let i = notes().length - 1; i >= 0; i--) {
+    const n = notes()[i];
+    if (n.type === "move") {
+      const t = n.to;
+      if (Math.abs(pt.x - (t.x + t.w)) <= tol && Math.abs(pt.y - (t.y + t.h)) <= tol) return { index: i, part: "resize" };
+      if (inside(pt, t)) return { index: i, part: "body" };
+    } else if (n.type === "point") {
+      if (Math.hypot(pt.x - n.rect.x, pt.y - n.rect.y) <= tol + 4 / state.scale) return { index: i, part: "none" };
+    } else if (inside(pt, n.rect)) {
+      return { index: i, part: "none" };
+    }
+  }
+  return null;
+}
+
+canvas.addEventListener("pointerdown", (ev) => {
+  if (state.sent) return;
+  const pt = toImage(ev);
+  const hit = hitTest(pt);
+  if (hit && (state.tool === "select" || (hit.part !== "none" && notes()[hit.index].type === "move"))) {
+    state.selected = hit.index;
+    const n = notes()[hit.index];
+    if (n.type === "move" && hit.part !== "none") {
+      state.drag = { kind: hit.part, start: pt, orig: { ...n.to }, ratio: n.rect.w / Math.max(1, n.rect.h) };
+      canvas.setPointerCapture(ev.pointerId);
+    }
+    renderNotes();
+    draw();
+    return;
+  }
+  if (state.tool === "select") { state.selected = -1; renderNotes(); draw(); return; }
+  if (state.tool === "point") {
+    notes().push({ type: "point", rect: { x: round1(pt.x), y: round1(pt.y), w: 0, h: 0 }, comment: "" });
+    afterAdd();
+    return;
+  }
+  state.drag = { kind: "new", start: pt, now: pt };
+  canvas.setPointerCapture(ev.pointerId);
+});
+
+canvas.addEventListener("pointermove", (ev) => {
+  const d = state.drag;
+  if (!d) return;
+  const pt = toImage(ev), p = page();
+  if (d.kind === "new") {
+    d.now = pt;
+  } else {
+    const n = notes()[state.selected];
+    if (d.kind === "body") {
+      n.to.x = round1(clamp(d.orig.x + pt.x - d.start.x, 0, p.width - d.orig.w));
+      n.to.y = round1(clamp(d.orig.y + pt.y - d.start.y, 0, p.height - d.orig.h));
+    } else {
+      let w = Math.max(MIN_BOX, pt.x - d.orig.x), h = Math.max(MIN_BOX, pt.y - d.orig.y);
+      if (ev.shiftKey) h = w / d.ratio;
+      n.to.w = round1(Math.min(w, p.width - d.orig.x));
+      n.to.h = round1(Math.min(h, p.height - d.orig.y));
+    }
+  }
+  draw();
+});
+
+canvas.addEventListener("pointerup", () => {
+  const d = state.drag;
+  state.drag = null;
+  if (!d || d.kind !== "new") { draw(); return; }
+  const r = normRect(d.start, d.now);
+  if (r.w < MIN_BOX || r.h < MIN_BOX) { draw(); return; }
+  const rect = { x: round1(r.x), y: round1(r.y), w: round1(r.w), h: round1(r.h) };
+  if (state.tool === "move") notes().push({ type: "move", rect, to: { ...rect }, comment: "" });
+  else notes().push({ type: "box", rect, comment: "" });
+  afterAdd();
+});
+
+function afterAdd() {
+  state.selected = notes().length - 1;
+  renderNotes();
+  renderPages();
+  draw();
+  if (notes()[state.selected].type !== "move") focusNote(state.selected);
+}
+
+// ------------------------------------------------------------ keys, submit
+
+document.querySelectorAll("#tools button").forEach((b) => { b.onclick = () => setTool(b.dataset.tool); });
+document.addEventListener("keydown", (ev) => {
+  if (ev.target.tagName === "TEXTAREA" || state.sent) return;
+  const keys = { v: "select", p: "point", r: "box", m: "move" };
+  if (keys[ev.key.toLowerCase()]) { setTool(keys[ev.key.toLowerCase()]); return; }
+  if ((ev.key === "Delete" || ev.key === "Backspace") && state.selected >= 0) { ev.preventDefault(); removeNote(state.selected); }
+});
+$("pageComment").addEventListener("input", savePageComment);
+$("pageComment").addEventListener("change", renderPages);
+window.addEventListener("resize", () => { if (state.pages.length) { fitCanvas(); draw(); } });
+
+function exportPng(p) {
+  const img = state.images[p.id];
+  const off = document.createElement("canvas");
+  off.width = p.width;
+  off.height = p.height;
+  paint(off.getContext("2d"), 1, img, p.annotations, -1);
+  return off.toDataURL("image/png");
+}
+
+$("done").addEventListener("click", async () => {
+  savePageComment();
+  const touched = state.pages.filter((p) => p.annotations.length || p.page_comment.trim());
+  const setComment = $("setComment").value;
+  if (!touched.length && !setComment.trim()) { setStatus("Add at least one mark or comment first.", true); return; }
+  const blank = touched.flatMap((p) => p.annotations.map((n, i) => ({ p, n, i }))).filter(({ n }) => n.type !== "move" && !n.comment.trim());
+  if (blank.length) {
+    const { p, i } = blank[0];
+    showPage(state.pages.indexOf(p));
+    state.selected = i;
+    renderNotes();
+    draw();
+    focusNote(i);
+    setStatus(`Mark ${i + 1} on ${p.name} has no comment.`, true);
+    return;
+  }
+  $("done").disabled = true;
+  setStatus("Sending…");
+  const body = {
+    set_comment: setComment,
+    pages: touched.map((p) => ({
+      id: p.id,
+      page_comment: p.page_comment,
+      annotations: p.annotations,
+      annotated_png: p.annotations.length ? exportPng(p) : null,
+    })),
+  };
+  try {
+    const res = await fetch("/api/feedback", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const out = await res.json();
+    if (!res.ok) throw new Error(out.error || res.statusText);
+    state.sent = true;
+    setStatus("Sent. The AI has your feedback; you can close this tab.");
+  } catch (err) {
+    $("done").disabled = false;
+    setStatus(`Not sent: ${err.message}`, true);
+  }
+});
+
+load();
+</script>
+</body>
+</html>

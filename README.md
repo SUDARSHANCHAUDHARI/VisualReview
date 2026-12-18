@@ -45,7 +45,7 @@ python3 visual_review.py capture --dir .visual-review --route /settings
 
 Annotator tools: **Point** (P), **Box** (R), **Move** (M: cut a region and drag it where it should go; the corner resizes, Shift keeps the ratio), **Select** (V). Delete removes the selected mark.
 
-Options: `--size 390x844` for a mobile viewport, `--wait 5000` for slow pages, `--timeout` and `--no-open` on `serve`. Set `VISUAL_REVIEW_CHROME` to use a specific Chrome binary.
+Options: `--size 390x844` for a mobile viewport, `--full-page` to shoot the whole page height instead of just the viewport (up to 16000px), `--wait 5000` to wait longer after the page loads, `--timeout` and `--no-open` on `serve`. Set `VISUAL_REVIEW_CHROME` to use a specific Chrome binary.
 
 ### Feedback format
 

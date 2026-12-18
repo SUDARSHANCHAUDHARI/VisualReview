@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license">
 </p>
 
-Telling an AI "move the second card next to the first one and make the button blue" takes a paragraph. Pointing at it takes a second. VisualReview screenshots the pages of a running web app, opens them in a browser annotator, and writes what you marked to `feedback.json`: numbered point and box comments, regions you dragged to a new spot, page comments and one comment for the whole set. An agent reads that, changes the code, re-shoots only the changed pages, and opens the next round.
+Telling an AI "move the second card next to the first one and make the button blue" takes a paragraph. Pointing at it takes a second. VisualReview screenshots the pages of a running web app, opens them in a browser annotator, and writes what you marked to `feedback.json`: numbered point and box comments, regions you dragged to a new spot, page comments and one comment for the whole set. An agent reads that, changes the code, re-shoots only the changed pages, and opens the next round. The workflow is inspired by [EditHere](https://github.com/Inginnng/EditHere); VisualReview is an independent implementation and shares no code with it.
 
 ## Screenshot
 
@@ -47,7 +47,7 @@ Annotator tools: **Point** (P), **Box** (R), **Move** (M: cut a region and drag 
 
 Options: `--size 390x844` for a mobile viewport, `--wait 5000` for slow pages, `--timeout` and `--no-open` on `serve`. Set `VISUAL_REVIEW_CHROME` to use a specific Chrome binary.
 
-## Feedback format
+### Feedback format
 
 `feedback.json` lists only pages that have marks; the rest are named in `untouched_pages`. Each annotation has `n`, `type` (`point`, `box` or `move`), `rect` (and `to` for `move`) in screenshot pixels, and `comment`. A reviewed page with marks also gets `<id>.annotated.png` with the numbered marks drawn on (`annotated_image` is `null` for a page with only a page comment).
 
@@ -57,10 +57,30 @@ Options: `--size 390x844` for a mobile viewport, `--wait 5000` for slow pages, `
 - Google Chrome Beta, Google Chrome or Chromium, for headless screenshots
 - Tests: `python3 -m unittest discover -s tests`
 
-## Credits
-
-The workflow is inspired by [EditHere](https://github.com/Inginnng/EditHere). VisualReview is an independent implementation and shares no code with it.
-
 ## Tools catalog
 
 Part of the private [SudarshanTechLabs Tools Catalog](https://github.com/SUDARSHANCHAUDHARI/ToolsCatalog), which tracks related utilities and portfolio readiness.
+
+## About
+
+I'm Sudarshan Kishor Chaudhari, a Senior Quality Engineer, Test Automation specialist, and AI systems builder based in Bangkok, Thailand.
+
+I have 13+ years of experience in software quality engineering, working across SaaS, fintech, gaming, web, mobile, cloud, and digital signage platforms. My background combines hands-on test automation with QA leadership, test strategy, CI/CD, release quality, production investigation, and cross-platform validation.
+
+Alongside my professional QA career, I run [SudarshanTechLabs](https://sudarshantechlabs.com/), my independent engineering and product lab where I design, build, test, and ship software across Android, web, AI, cybersecurity, developer tooling, and cross-platform applications.
+
+### What I work on
+
+- ⚙️ **Quality Engineering & Test Automation** — Playwright, Selenium, Cypress, Appium, API testing, automation frameworks, end-to-end testing, CI/CD, release gates, GitHub Actions, risk-based testing, and production validation
+- 🤖 **AI Systems & Automation** — AI agents, multi-agent orchestration, MCP servers, AI-assisted QA, prompt tooling, developer workflows, automation systems, and Claude Code plugins
+- 📱 **Mobile & Cross-Platform Applications** — Android applications built with Kotlin and Jetpack Compose, Google Play releases, automated build and publishing pipelines, and cross-platform development spanning iOS, web, Windows, and macOS
+- 🌐 **Web Applications & Platforms** — Full-stack applications using Next.js, TypeScript, Firebase, Cloudflare, REST APIs, and modern web infrastructure
+- 🛠️ **Developer Tooling & CLI Engineering** — Rust, Python, TypeScript, CLI utilities, multi-repository tooling, build automation, release tooling, and engineering productivity systems
+- 🛡️ **Cybersecurity & Observability** — Threat detection, log analysis, security auditing, vulnerability assessment, monitoring, and security-focused developer tools
+- 📺 **Digital Signage & Device Platforms** — Content validation, playback testing, device compatibility, production investigation, monitoring, and QA across diverse hardware and operating-system environments
+
+My work sits at the intersection of quality engineering, automation, AI, and software development. I approach products with a QA mindset from the beginning: understanding failure modes, designing for testability, automating repetitive work, and building release confidence into the engineering process.
+
+Through SudarshanTechLabs, I also build products and tools from idea to production, covering architecture, development, testing, CI/CD, release automation, monitoring, and ongoing maintenance.
+
+🌐 [sudarshantechlabs.com](https://sudarshantechlabs.com/) · 💼 [LinkedIn](https://linkedin.com/in/sudarshan-chaudhari) · 🐙 [GitHub](https://github.com/SUDARSHANCHAUDHARI) · ✉️ [sunny.sudarshan@gmail.com](mailto:sunny.sudarshan@gmail.com)

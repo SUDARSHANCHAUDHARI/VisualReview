@@ -50,6 +50,7 @@ ANNOTATOR_FILE = Path(__file__).resolve().parent / "annotator.html"
 MAX_BODY_BYTES = 256 * 1024 * 1024  # annotated full-page PNGs travel as base64
 MAX_PAGES = 64
 ANNOTATION_TYPES = ("point", "box", "move")
+RESULT_STATUSES = ("fixed", "not_fixed")
 CHROME_CANDIDATES = (
     "/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta",
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -194,6 +195,23 @@ def _annotation(raw: Any, index: int, where: str) -> dict[str, Any]:
     return note
 
 
+def _results(raw: Any, field: str) -> dict[int, str]:
+    """The user's verdicts on last round's marks: mark number -> fixed / not_fixed."""
+    if raw in (None, []):
+        return {}
+    if not isinstance(raw, list):
+        raise ReviewError(f"{field} must be a list")
+    out: dict[int, str] = {}
+    for j, item in enumerate(raw):
+        n = item.get("n") if isinstance(item, dict) else None
+        if not isinstance(n, int) or isinstance(n, bool) or n < 1:
+            raise ReviewError(f"{field}[{j}].n must be a mark number")
+        if item.get("status") not in RESULT_STATUSES:
+            raise ReviewError(f"{field}[{j}].status must be one of {', '.join(RESULT_STATUSES)}")
+        out[n] = item["status"]
+    return out
+
+
 def _decode_png(data_url: Any, field: str) -> bytes | None:
     if data_url in (None, ""):
         return None
@@ -208,12 +226,15 @@ def _decode_png(data_url: Any, field: str) -> bytes | None:
 
 
 def build_feedback(pages_doc: dict[str, Any], payload: Any, now: str | None = None,
-                   elements_for: Callable[[dict[str, Any]], list[dict[str, Any]]] | None = None) -> tuple[dict[str, Any], dict[str, bytes]]:
+                   elements_for: Callable[[dict[str, Any]], list[dict[str, Any]]] | None = None,
+                   previous_for: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None) -> tuple[dict[str, Any], dict[str, bytes]]:
     """Validate what the annotator posted and turn it into feedback.json plus annotated PNGs.
 
     Only pages that carry a comment or an annotation are listed in full; the rest go in
     untouched_pages by id, so the agent does not load images nobody commented on.
     With `elements_for` (page -> its element map), each mark gets the page elements it points at.
+    With `previous_for` (page -> last round's shot and marks), the user's fixed / not fixed verdicts
+    on those marks are listed under previous_round.
     """
     if not isinstance(payload, dict):
         raise ReviewError("feedback must be a JSON object")
@@ -237,9 +258,21 @@ def build_feedback(pages_doc: dict[str, Any], payload: Any, now: str | None = No
             raise ReviewError(f"pages[{i}].annotations must be a list")
         notes = [_annotation(note, j, f"pages[{i}]") for j, note in enumerate(notes_raw)]
         page_comment = _text(raw.get("page_comment"), f"pages[{i}].page_comment")
-        if not notes and not page_comment:
+        results = _results(raw.get("previous_results"), f"pages[{i}].previous_results")
+        if not notes and not page_comment and not results:
             continue
         page = known[page_id]
+        previous_round = None
+        if results:
+            prev = previous_for(page) if previous_for else None
+            old = {note["n"]: note for note in (prev or {}).get("annotations", [])}
+            unknown = sorted(set(results) - set(old))
+            if unknown:
+                raise ReviewError(f"pages[{i}].previous_results names mark {unknown[0]}, which last round does not have")
+            previous_round = {"round": prev["round"], "results": [
+                # rect / to come along so a not-fixed move can be redone without its old screenshot
+                {**{k: old[n][k] for k in ("n", "type", "rect", "to", "comment") if k in old[n]}, "status": results[n]}
+                for n in sorted(results)]}
         elements = elements_for(page) if elements_for and notes else []
         if elements:
             for note in notes:
@@ -255,6 +288,8 @@ def build_feedback(pages_doc: dict[str, Any], payload: Any, now: str | None = No
             "page_comment": page_comment,
             "annotations": notes,
         }
+        if previous_round:
+            entry["previous_round"] = previous_round
         png = _decode_png(raw.get("annotated_png"), f"pages[{i}].annotated_png")
         if png is not None:
             entry["annotated_image"] = f"{page_id}.annotated.png"
@@ -292,8 +327,10 @@ def build_draft(pages_doc: dict[str, Any], payload: Any) -> dict[str, Any]:
             raise ReviewError(f"pages[{i}].annotations must be a list")
         notes = [_annotation(note, j, f"pages[{i}]") for j, note in enumerate(notes_raw)]
         page_comment = _text(raw.get("page_comment"), f"pages[{i}].page_comment")
-        if notes or page_comment:
-            pages.append({"id": raw["id"], "page_comment": page_comment, "annotations": notes})
+        results = _results(raw.get("previous_results"), f"pages[{i}].previous_results")
+        if notes or page_comment or results:
+            pages.append({"id": raw["id"], "page_comment": page_comment, "annotations": notes,
+                          "previous_results": [{"n": n, "status": st} for n, st in sorted(results.items())]})
     return {"round": pages_doc.get("round", 1), "set_comment": _text(payload.get("set_comment"), "set_comment"), "pages": pages}
 
 
@@ -302,6 +339,32 @@ def current_draft(pages_doc: dict[str, Any], draft: dict[str, Any] | None) -> di
     if not draft or draft.get("round") != pages_doc.get("round", 1):
         return {}
     return draft
+
+
+MAX_ROUND_LOOKBACK = 100  # archives searched for a page's latest review
+
+
+def _round_number(value: Any, default: int) -> int:
+    """A round from pages.json, which may have been edited: a positive whole number, else `default`."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 1:
+        return default
+    return int(value)
+
+
+def choose_previous(page_id: str, shot_round: int, current_round: int,
+                    feedback_of: Callable[[int], dict[str, Any] | None]) -> int | None:
+    """The round in which the user last reviewed the page's current shot, or None if they never did.
+
+    The shot was taken in `shot_round`; it was on screen in every round from then to `current_round`.
+    The newest of those whose feedback lists the page holds the marks to judge after a re-capture.
+    """
+    lowest = max(shot_round, current_round - MAX_ROUND_LOOKBACK)
+    for round_number in range(current_round, lowest - 1, -1):
+        doc = feedback_of(round_number) or {}
+        pages = doc.get("pages")
+        if isinstance(pages, list) and any(isinstance(p, dict) and p.get("id") == page_id for p in pages):
+            return round_number
+    return None
 
 
 def merge_pages(existing: dict[str, Any] | None, captured: list[dict[str, Any]], base_url: str, size: tuple[int, int]) -> dict[str, Any]:
@@ -316,6 +379,7 @@ def merge_pages(existing: dict[str, Any] | None, captured: list[dict[str, Any]],
     doc["size"] = list(size)
     index = {page["id"]: i for i, page in enumerate(doc["pages"])}
     for page in captured:
+        page = dict(page, round=doc["round"])  # the round this shot belongs to
         if page["id"] in index:
             doc["pages"][index[page["id"]]] = page
         else:
@@ -695,8 +759,38 @@ def cmd_capture(args: argparse.Namespace) -> int:
                 page["elements"] = f"{page_id}.elements.json"
                 write_json(Path(staging) / page["elements"], {"page": page_id, "elements": elements})
             captured.append(page)
+        old_pages = {p["id"]: p for p in (existing or {}).get("pages", [])}
+        rotate: set[str] = set()
+        if existing is not None:
+            existing_round = _round_number(existing.get("round"), 1)
+
+            def feedback_of(round_number: int) -> dict[str, Any] | None:  # this round's feedback, live or archived
+                name = FEEDBACK_FILE if round_number == existing_round else f"feedback-round-{round_number}.json"
+                try:
+                    return load_json(out_dir / name)
+                except ReviewError:
+                    return None
+
+            for page in captured:  # for the before/after view: the shot the user last reviewed
+                old = old_pages.get(page["id"])
+                if old is None:
+                    continue
+                kept = old.get("previous")
+                choice = choose_previous(page["id"], _round_number(old.get("round"), existing_round), existing_round, feedback_of)
+                if choice is not None and (out_dir / old["image"]).is_file():
+                    page["previous"] = {"image": f"{page['id']}.prev.png", "round": choice,
+                                        "width": old["width"], "height": old["height"]}
+                    rotate.add(page["id"])
+                elif isinstance(kept, dict) and kept.get("image") == f"{page['id']}.prev.png" and (out_dir / kept["image"]).is_file():
+                    page["previous"] = kept  # this shot was never reviewed: keep comparing with the one that was
         doc = merge_pages(existing, captured, base_url, size)
+        captured_ids = {page["id"] for page in captured}
+        for page in doc["pages"]:
+            if page["id"] not in captured_ids:
+                page.pop("previous", None)  # not re-shot: nothing new to compare, and its verdicts are in
         for page in captured:
+            if page["id"] in rotate:
+                (out_dir / old_pages[page["id"]]["image"]).replace(out_dir / page["previous"]["image"])
             (Path(staging) / page["image"]).replace(out_dir / page["image"])
             elements_file = out_dir / f"{page['id']}.elements.json"
             if "elements" in page:
@@ -798,6 +892,27 @@ class ReviewHandler(BaseHTTPRequestHandler):
         # Re-check the shape: the file sits in the review folder and may have been edited.
         return shot_elements((doc or {}).get("elements"), (0.0, 0.0), (page["width"], page["height"]))
 
+    def _previous(self, page: dict[str, Any]) -> dict[str, Any] | None:
+        """Last round's shot of this page and the marks made on it, or None (first round, missing files)."""
+        prev = page.get("previous")
+        if not isinstance(prev, dict) or prev.get("image") != f"{page['id']}.prev.png":
+            return None
+        if not (self.server.review_dir / prev["image"]).is_file():
+            return None
+        round_number = _round_number(prev.get("round"), 0)
+        if not round_number:
+            return None
+        try:
+            past = load_json(self.server.review_dir / f"feedback-round-{round_number}.json") or {}
+            raw = next((p for p in past.get("pages", []) if isinstance(p, dict) and p.get("id") == page["id"]), {})
+            notes = raw.get("annotations", [])
+            # Re-check: the archive sits in the review folder and may have been edited. Numbers stay 1..N as sent.
+            annotations = [_annotation(note, j, "previous") for j, note in enumerate(notes if isinstance(notes, list) else [])]
+            return {"round": round_number, "image": prev["image"], "width": int(prev["width"]),
+                    "height": int(prev["height"]), "annotations": annotations}
+        except (ReviewError, KeyError, TypeError, ValueError, OverflowError, OSError):
+            return None  # an unreadable archive costs the before view, never the review
+
     def do_GET(self) -> None:
         if not self._host_ok():
             self._json(403, {"error": "forbidden host"})
@@ -807,6 +922,9 @@ class ReviewHandler(BaseHTTPRequestHandler):
                 self._send(200, ANNOTATOR_FILE.read_bytes(), "text/html; charset=utf-8")
             elif self.path == "/api/pages":
                 self._json(200, self._pages())
+            elif self.path == "/api/previous":
+                found = {page["id"]: self._previous(page) for page in self._pages().get("pages", [])}
+                self._json(200, {pid: prev for pid, prev in found.items() if prev})
             elif self.path == "/api/draft":
                 pages = self._pages()
                 try:
@@ -818,7 +936,12 @@ class ReviewHandler(BaseHTTPRequestHandler):
                 self._json(200, draft)
             elif self.path.startswith("/img/"):
                 name = self.path[len("/img/"):].split("?", 1)[0]
-                allowed = {page["image"] for page in self._pages().get("pages", [])}
+                allowed = set()
+                for page in self._pages().get("pages", []):
+                    allowed.add(page["image"])
+                    prev = page.get("previous")  # name check only; the archive is read by /api/previous
+                    if isinstance(prev, dict) and prev.get("image") == f"{page['id']}.prev.png":
+                        allowed.add(prev["image"])
                 if name not in allowed:
                     self._json(404, {"error": "unknown image"})
                     return
@@ -858,7 +981,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
                 if self.path == "/api/draft":
                     self._save_draft(payload)
                     return
-                feedback, images = build_feedback(self._pages(), payload, elements_for=self._elements)
+                feedback, images = build_feedback(self._pages(), payload, elements_for=self._elements, previous_for=self._previous)
                 for name, data in images.items():
                     (self.server.review_dir / name).write_bytes(data)
                 path = self.server.review_dir / FEEDBACK_FILE

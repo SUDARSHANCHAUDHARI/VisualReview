@@ -34,7 +34,7 @@
   aside h2:first-child { margin-top: 0; }
   .note { border: 1px solid var(--line); border-radius: var(--radius); padding: 8px; margin-bottom: 8px; }
   .note.on { border-color: var(--accent); }
-  .note .row { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; font-size: 12px; color: var(--muted); }
+  .note .row, .prev .row { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; font-size: 12px; color: var(--muted); }
   .note .row button { margin-left: auto; border: none; background: none; color: var(--muted); cursor: pointer; font-size: 16px; line-height: 1; }
   .tag { display: inline-block; min-width: 20px; text-align: center; color: var(--panel); border-radius: 10px; font-weight: 600; padding: 0 6px; }
   textarea { width: 100%; min-height: 54px; resize: vertical; border: 1px solid var(--line); border-radius: 6px; padding: 6px; font: inherit; }
@@ -46,6 +46,15 @@
   .status.err { color: var(--mark); }
   .draft { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); margin-bottom: 8px; }
   .draft[hidden] { display: none; }
+  .view { border: 1px solid var(--line); background: var(--panel); border-radius: var(--radius); padding: 6px 10px; cursor: pointer; font: inherit; }
+  .view.on { background: var(--move); border-color: var(--move); color: var(--panel); }
+  .view[hidden] { display: none; }
+  .prev { border: 1px dashed var(--line); border-radius: var(--radius); padding: 8px; margin-bottom: 8px; }
+  .prev p { margin: 4px 0 6px; white-space: pre-wrap; }
+  .verdict { display: flex; gap: 6px; }
+  .verdict button { flex: 1; border: 1px solid var(--line); background: var(--panel); border-radius: 6px; padding: 4px; cursor: pointer; font: inherit; font-size: 12px; }
+  .verdict button.fixed { background: var(--move); border-color: var(--move); color: var(--panel); }
+  .verdict button.not_fixed { background: var(--mark); border-color: var(--mark); color: var(--panel); }
   .draft button { margin-left: auto; border: 1px solid var(--line); background: var(--panel); border-radius: 6px; padding: 2px 8px; cursor: pointer; font: inherit; }
 </style>
 </head>
@@ -59,6 +68,7 @@
       <button data-tool="box" title="Box comment (R)">Box <kbd>R</kbd></button>
       <button data-tool="move" title="Cut a region and drag it where it should go (M)">Move <kbd>M</kbd></button>
     </div>
+    <button class="view" id="view" hidden title="Compare with last round's shot and marks (B)">Before <kbd>B</kbd></button>
     <span class="round" id="round"></span>
     <span class="hint" id="hint"></span>
   </header>
@@ -69,6 +79,7 @@
       <h2>This page</h2>
       <div id="notes"></div>
       <textarea id="pageComment" placeholder="Comment on the whole page"></textarea>
+      <div id="previous"></div>
       <h2>Whole set</h2>
       <textarea id="setComment" placeholder="Comment that applies to every page (shared styles, components)"></textarea>
     </div>
@@ -92,7 +103,8 @@ const HANDLE = 10, MIN_BOX = 4;
 
 const DRAFT_DELAY = 700;  // ms after the last change before the draft is saved
 const state = { doc: null, pages: [], current: 0, tool: "box", selected: -1, images: {}, scale: 1, drag: null, sent: false,
-                draftTimer: null, draftDirty: false, draftChain: Promise.resolve(), draftError: false };
+                draftTimer: null, draftDirty: false, draftChain: Promise.resolve(), draftError: false,
+                previous: {}, prevImages: {}, view: "after" };
 const $ = (id) => document.getElementById(id);
 const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 const canvas = $("canvas"), ctx = canvas.getContext("2d");
@@ -105,7 +117,7 @@ async function load() {
     const res = await fetch("/api/pages");
     if (!res.ok) throw new Error((await res.json()).error || res.statusText);
     state.doc = await res.json();
-    state.pages = state.doc.pages.map((p) => ({ ...p, annotations: [], page_comment: "" }));
+    state.pages = state.doc.pages.map((p) => ({ ...p, annotations: [], page_comment: "", results: {} }));
     if (!state.pages.length) throw new Error("No pages in this review.");
     $("round").textContent = `Round ${state.doc.round} · ${state.pages.length} page${state.pages.length > 1 ? "s" : ""}`;
     await Promise.all(state.pages.map((p) => new Promise((resolve, reject) => {
@@ -114,12 +126,91 @@ async function load() {
       img.onerror = () => reject(new Error(`Could not load ${p.image}`));
       img.src = `/img/${encodeURIComponent(p.image)}`;
     })));
+    await loadPrevious();
     await restoreDraft();
     setTool("box");
     showPage(0);
   } catch (err) {
     setStatus(err.message, true);
   }
+}
+
+// ------------------------------------------------------------ before / after
+// A re-captured page keeps last round's shot. Its old marks can be shown on it (Before) and
+// each one judged fixed or not fixed; the verdicts go to the AI as previous_round.
+
+async function loadPrevious() {
+  let found = {};
+  try {
+    const res = await fetch("/api/previous");
+    if (res.ok) found = await res.json();
+  } catch (err) { return; }  // first round, or no previous shots: nothing to compare
+  await Promise.all(Object.entries(found).map(([id, old]) => new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => { state.previous[id] = old; state.prevImages[id] = img; resolve(); };
+    img.onerror = () => resolve();  // no before view for this page, the rest still works
+    img.src = `/img/${encodeURIComponent(old.image)}`;
+  })));
+}
+
+const prev = () => state.previous[page().id];
+
+function setView(view) {
+  state.view = prev() ? view : "after";
+  state.drag = null;  // a drag begun in one view must not finish at the other view's scale
+  if (state.view === "before") { state.selected = -1; markSelectedCard(); }
+  $("view").classList.toggle("on", state.view === "before");
+  $("view").innerHTML = state.view === "before" ? "After <kbd>B</kbd>" : "Before <kbd>B</kbd>";
+  $("hint").textContent = state.view === "before"
+    ? `Round ${prev().round}: the shot you reviewed last time, with your marks. Read only.`
+    : HINTS[state.tool];
+  canvas.style.cursor = state.view === "before" || state.tool === "select" ? "default" : "crosshair";
+  fitCanvas();
+  draw();
+}
+
+function setVerdict(n, status) {
+  const results = page().results;
+  if (results[n] === status) delete results[n]; else results[n] = status;
+  renderPrevious();
+  renderPages();
+  scheduleDraft();
+}
+
+function renderPrevious() {
+  const box = $("previous"), old = prev();
+  box.innerHTML = "";
+  $("view").hidden = !old;
+  if (!old || !old.annotations.length) return;
+  const title = document.createElement("h2");
+  title.textContent = `Last round (round ${old.round}): fixed?`;
+  box.append(title);
+  old.annotations.forEach((n) => {
+    const card = document.createElement("div");
+    card.className = "prev";
+    const row = document.createElement("div");
+    row.className = "row";
+    const tag = document.createElement("span");
+    tag.className = "tag";
+    tag.style.background = css(COLORS[n.type]);
+    tag.textContent = n.n;
+    const kind = document.createElement("span");
+    kind.textContent = n.type === "move" ? "move region" : n.type;
+    row.append(tag, kind);
+    const text = document.createElement("p");
+    text.textContent = n.comment || "(no comment)";
+    const verdict = document.createElement("div");
+    verdict.className = "verdict";
+    [["fixed", "Fixed"], ["not_fixed", "Not fixed"]].forEach(([status, label]) => {
+      const b = document.createElement("button");
+      b.textContent = label;
+      if (page().results[n.n] === status) b.className = status;
+      b.onclick = () => setVerdict(n.n, status);
+      verdict.append(b);
+    });
+    card.append(row, text, verdict);
+    box.append(card);
+  });
 }
 
 // ------------------------------------------------------------ draft
@@ -144,6 +235,9 @@ async function restoreDraft() {
     if (!p) return;
     p.annotations = (d.annotations || []).map(cleanNote);
     p.page_comment = d.page_comment || "";
+    p.results = {};
+    (d.previous_results || []).forEach((r) => { if (state.previous[p.id]) p.results[r.n] = r.status; });
+    marks += Object.keys(p.results).length;
     marks += p.annotations.length;
     comments += p.page_comment.trim() ? 1 : 0;
   });
@@ -161,9 +255,12 @@ function draftBody() {
   savePageComment();
   return {
     set_comment: $("setComment").value,
-    pages: state.pages.map((p) => ({ id: p.id, page_comment: p.page_comment, annotations: p.annotations.map(cleanNote) })),
+    pages: state.pages.map((p) => ({ id: p.id, page_comment: p.page_comment, annotations: p.annotations.map(cleanNote),
+                                     previous_results: resultList(p) })),
   };
 }
+
+const resultList = (p) => Object.entries(p.results).map(([n, status]) => ({ n: Number(n), status }));
 
 function scheduleDraft() {
   if (state.sent) return;
@@ -196,12 +293,13 @@ async function saveDraftNow() {
 
 $("discard").addEventListener("click", () => {
   if (!confirm("Remove the restored marks and comments?")) return;
-  state.pages.forEach((p) => { p.annotations = []; p.page_comment = ""; });
+  state.pages.forEach((p) => { p.annotations = []; p.page_comment = ""; p.results = {}; });
   $("setComment").value = "";
   $("pageComment").value = "";
   $("draft").hidden = true;
   state.selected = -1;
   renderNotes();
+  renderPrevious();
   renderPages();
   draw();
   scheduleDraft();
@@ -222,6 +320,7 @@ function setStatus(text, isError) {
 function setTool(tool) {
   state.tool = tool;
   document.querySelectorAll("#tools button").forEach((b) => b.classList.toggle("on", b.dataset.tool === tool));
+  if (state.view === "before" && state.pages.length) setView("after");
   $("hint").textContent = HINTS[tool];
   canvas.style.cursor = tool === "select" ? "default" : "crosshair";
 }
@@ -231,18 +330,25 @@ function showPage(index) {
   state.current = index;
   state.selected = -1;
   $("pageComment").value = page().page_comment;
-  fitCanvas();
+  state.view = "after";
   renderPages();
   renderNotes();
-  draw();
+  renderPrevious();
+  setView("after");
 }
 
 function savePageComment() {
   if (state.pages.length) page().page_comment = $("pageComment").value;
 }
 
+function shown() {  // what the canvas shows: this round's shot, or last round's in the before view
+  const p = page();
+  if (state.view === "before") return { width: prev().width, height: prev().height, img: state.prevImages[p.id], marks: prev().annotations };
+  return { width: p.width, height: p.height, img: state.images[p.id], marks: p.annotations };
+}
+
 function fitCanvas() {
-  const p = page(), stage = $("stage");
+  const p = shown(), stage = $("stage");
   const avail = Math.max(200, stage.clientWidth - 32);
   state.scale = Math.min(1, avail / p.width);
   canvas.width = Math.round(p.width * state.scale);
@@ -255,7 +361,7 @@ function renderPages() {
   state.pages.forEach((p, i) => {
     const b = document.createElement("button");
     b.className = "page" + (i === state.current ? " on" : "");
-    const count = p.annotations.length + (p.page_comment.trim() ? 1 : 0);
+    const count = p.annotations.length + (p.page_comment.trim() ? 1 : 0) + Object.keys(p.results).length;
     const img = document.createElement("img");
     img.src = state.images[p.id].src;
     img.alt = "";
@@ -380,7 +486,8 @@ function draw() {
   const p = page();
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.clearRect(0, 0, canvas.width, canvas.height);
-  paint(ctx, state.scale, state.images[p.id], notes(), state.selected);
+  const view = shown();
+  paint(ctx, state.scale, view.img, view.marks, state.view === "before" ? -1 : state.selected);
   const d = state.drag;
   if (d && d.kind === "new") {
     const r = normRect(d.start, d.now);
@@ -429,7 +536,7 @@ function hitTest(pt) {
 }
 
 canvas.addEventListener("pointerdown", (ev) => {
-  if (state.sent) return;
+  if (state.sent || state.view === "before") return;
   const pt = toImage(ev);
   const hit = hitTest(pt);
   if (hit && (state.tool === "select" || (hit.part !== "none" && notes()[hit.index].type === "move"))) {
@@ -499,11 +606,13 @@ function afterAdd() {
 // ------------------------------------------------------------ keys, submit
 
 document.querySelectorAll("#tools button").forEach((b) => { b.onclick = () => setTool(b.dataset.tool); });
+$("view").addEventListener("click", () => setView(state.view === "before" ? "after" : "before"));
 document.addEventListener("keydown", (ev) => {
   if (ev.target.tagName === "TEXTAREA" || state.sent) return;
+  if (ev.key.toLowerCase() === "b") { if (prev()) setView(state.view === "before" ? "after" : "before"); return; }
   const keys = { v: "select", p: "point", r: "box", m: "move" };
   if (keys[ev.key.toLowerCase()]) { setTool(keys[ev.key.toLowerCase()]); return; }
-  if ((ev.key === "Delete" || ev.key === "Backspace") && state.selected >= 0) { ev.preventDefault(); removeNote(state.selected); }
+  if ((ev.key === "Delete" || ev.key === "Backspace") && state.selected >= 0 && state.view !== "before") { ev.preventDefault(); removeNote(state.selected); }
 });
 $("pageComment").addEventListener("input", () => { savePageComment(); scheduleDraft(); });
 $("setComment").addEventListener("input", scheduleDraft);
@@ -521,7 +630,7 @@ function exportPng(p) {
 
 $("done").addEventListener("click", async () => {
   savePageComment();
-  const touched = state.pages.filter((p) => p.annotations.length || p.page_comment.trim());
+  const touched = state.pages.filter((p) => p.annotations.length || p.page_comment.trim() || Object.keys(p.results).length);
   const setComment = $("setComment").value;
   if (!touched.length && !setComment.trim()) { setStatus("Add at least one mark or comment first.", true); return; }
   const blank = touched.flatMap((p) => p.annotations.map((n, i) => ({ p, n, i }))).filter(({ n }) => n.type !== "move" && !n.comment.trim());
@@ -544,6 +653,7 @@ $("done").addEventListener("click", async () => {
       id: p.id,
       page_comment: p.page_comment,
       annotations: p.annotations,
+      previous_results: resultList(p),
       annotated_png: p.annotations.length ? exportPng(p) : null,
     })),
   };

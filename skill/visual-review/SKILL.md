@@ -37,8 +37,10 @@ python3 "$VR" serve --dir .visual-review
 
 It opens the annotator and blocks until the user presses Done (exit 0) or the timeout passes
 (exit 2, default one hour). Always run it in the background and act when it exits: a
-foreground shell call is cut off long before the user finishes, and the marks in the tab
-are lost if the server dies. Tell the user the annotator is open and you are waiting.
+foreground shell call is cut off long before the user finishes. Tell the user the annotator
+is open and you are waiting. Marks are autosaved to `.visual-review/draft.json`: if `serve`
+timed out or died before Done, run it again (do not re-capture first, that starts a new round)
+and the user's marks come back. Never edit or delete `draft.json` yourself.
 
 ## 3. Read the feedback
 

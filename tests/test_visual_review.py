@@ -2,6 +2,7 @@
 """Unit tests for the pure parts of visual_review.py and one in-process server round trip."""
 
 import base64
+import http.client
 import json
 import os
 import struct
@@ -367,6 +368,83 @@ class ElementMapTests(unittest.TestCase):
         self.assertNotIn("targets", plain["pages"][0]["annotations"][0])
 
 
+class DraftTests(unittest.TestCase):
+    def test_draft_keeps_only_pages_with_marks_and_validates_them(self):
+        payload = {"set_comment": " tighter ", "pages": [
+            {"id": "home", "page_comment": "", "annotations": [{"type": "point", "rect": {"x": 1, "y": 1, "w": 0, "h": 0}, "comment": "a"}]},
+            {"id": "settings", "page_comment": "", "annotations": []},
+        ]}
+        draft = vr.build_draft(pages_doc(), payload)
+        self.assertEqual(draft["round"], 2)
+        self.assertEqual(draft["set_comment"], "tighter")
+        self.assertEqual([p["id"] for p in draft["pages"]], ["home"])
+        with self.assertRaises(vr.ReviewError):
+            vr.build_draft(pages_doc(), {"pages": [{"id": "nope"}]})
+        with self.assertRaises(vr.ReviewError):
+            vr.build_draft(pages_doc(), {"pages": [{"id": "home", "annotations": [{"type": "point", "rect": {"x": "NaN"}}]}]})
+
+    def test_draft_from_an_older_round_is_ignored(self):
+        self.assertEqual(vr.current_draft(pages_doc(), {"round": 1, "pages": [{"id": "home"}]}), {})
+        self.assertEqual(vr.current_draft(pages_doc(), None), {})
+        self.assertEqual(vr.current_draft(pages_doc(), {"round": 2, "pages": []})["round"], 2)
+
+
+class DraftServerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.review = Path(self.tmp.name)
+        vr.write_json(self.review / vr.PAGES_FILE, pages_doc())
+        self.server = vr.ReviewServer(("127.0.0.1", 0), self.review)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    def post(self, body: bytes) -> int:
+        req = urllib.request.Request(self.base + "/api/draft", data=body, headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req) as res:
+                return res.status
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            return exc.code
+
+    def get(self) -> dict:
+        with urllib.request.urlopen(self.base + "/api/draft") as res:
+            return json.load(res)
+
+    def test_draft_waiting_on_the_lock_after_feedback_is_refused(self):
+        self.server.sent = True  # feedback saved; done is set only after its reply
+        self.assertEqual(self.post(json.dumps({"set_comment": "late"}).encode()), 409)
+        self.assertFalse((self.review / vr.DRAFT_FILE).exists())
+
+    def test_empty_draft_removes_the_file_and_oversized_is_refused(self):
+        self.assertEqual(self.post(json.dumps({"set_comment": "x"}).encode()), 200)
+        self.assertTrue((self.review / vr.DRAFT_FILE).exists())
+        self.assertEqual(self.post(json.dumps({"set_comment": "", "pages": []}).encode()), 200)
+        self.assertFalse((self.review / vr.DRAFT_FILE).exists())
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=5)
+        try:  # claim an oversized body; the server must refuse before reading it
+            conn.putrequest("POST", "/api/draft")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Content-Length", str(vr.MAX_DRAFT_BYTES + 1))
+            conn.endheaders()
+            self.assertEqual(conn.getresponse().status, 413)
+        finally:
+            conn.close()
+
+    def test_bad_or_old_draft_files_start_clean(self):
+        vr.write_json(self.review / vr.DRAFT_FILE, {"round": 2, "pages": {}})
+        self.assertEqual(self.get(), {})
+        vr.write_json(self.review / vr.DRAFT_FILE, {"round": 1, "set_comment": "old round", "pages": []})
+        self.assertEqual(self.get(), {})
+        vr.write_json(self.review / vr.DRAFT_FILE, {"round": 2, "set_comment": "ok", "pages": []})
+        self.assertEqual(self.get()["set_comment"], "ok")
+
+
 class FullPageTests(unittest.TestCase):
     def test_height_is_clamped(self):
         self.assertEqual(vr.full_page_height({"cssContentSize": {"height": 3348.4}}, 800), 3349)
@@ -408,6 +486,16 @@ class ServerRoundTripTests(unittest.TestCase):
                     self.assertEqual(ctx.exception.code, 403)
                     ctx.exception.close()
                 self.assertFalse(server.done.is_set())
+                json_headers = {"Content-Type": "application/json"}
+                draft = json.dumps({"set_comment": "wip", "pages": []}).encode()
+                with urllib.request.urlopen(urllib.request.Request(base + "/api/draft", data=draft, headers=json_headers)) as res:
+                    self.assertTrue(json.load(res)["ok"])
+                with urllib.request.urlopen(base + "/api/draft") as res:
+                    self.assertEqual(json.load(res)["set_comment"], "wip")
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(urllib.request.Request(base + "/api/draft", data=draft, headers={"Content-Type": "text/plain"}))
+                self.assertEqual(ctx.exception.code, 403)
+                ctx.exception.close()
                 req = urllib.request.Request(base + "/api/feedback", data=body, headers={"Content-Type": "application/json"})
                 with urllib.request.urlopen(req) as res:
                     self.assertTrue(json.load(res)["ok"])
@@ -415,6 +503,12 @@ class ServerRoundTripTests(unittest.TestCase):
                 saved = json.loads((review / vr.FEEDBACK_FILE).read_text())
                 self.assertEqual(saved["pages"][0]["page_comment"], "bigger title")
                 self.assertEqual(saved["pages"][0]["annotations"][0]["targets"][0]["selector"], "#title")
+                self.assertFalse((review / vr.DRAFT_FILE).exists(), "sending clears the draft")
+                with self.assertRaises(urllib.error.HTTPError) as ctx:  # a late autosave must not bring it back
+                    urllib.request.urlopen(urllib.request.Request(base + "/api/draft", data=draft, headers=json_headers))
+                self.assertEqual(ctx.exception.code, 409)
+                ctx.exception.close()
+                self.assertFalse((review / vr.DRAFT_FILE).exists())
             finally:
                 server.shutdown()
                 server.server_close()

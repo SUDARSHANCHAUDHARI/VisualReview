@@ -44,6 +44,9 @@
   .done:disabled { opacity: .6; cursor: default; }
   .status { font-size: 12px; color: var(--muted); margin-top: 8px; min-height: 16px; }
   .status.err { color: var(--mark); }
+  .draft { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); margin-bottom: 8px; }
+  .draft[hidden] { display: none; }
+  .draft button { margin-left: auto; border: 1px solid var(--line); background: var(--panel); border-radius: 6px; padding: 2px 8px; cursor: pointer; font: inherit; }
 </style>
 </head>
 <body>
@@ -70,6 +73,7 @@
       <textarea id="setComment" placeholder="Comment that applies to every page (shared styles, components)"></textarea>
     </div>
     <div class="foot">
+      <div class="draft" id="draft" hidden><span id="draftText"></span><button id="discard" title="Remove the restored marks and comments">Discard</button></div>
       <button class="done" id="done">Done: send to AI</button>
       <div class="status" id="status"></div>
     </div>
@@ -86,7 +90,9 @@ const HINTS = {
 const COLORS = { point: "--mark", box: "--mark", move: "--move" };
 const HANDLE = 10, MIN_BOX = 4;
 
-const state = { doc: null, pages: [], current: 0, tool: "box", selected: -1, images: {}, scale: 1, drag: null, sent: false };
+const DRAFT_DELAY = 700;  // ms after the last change before the draft is saved
+const state = { doc: null, pages: [], current: 0, tool: "box", selected: -1, images: {}, scale: 1, drag: null, sent: false,
+                draftTimer: null, draftDirty: false, draftChain: Promise.resolve(), draftError: false };
 const $ = (id) => document.getElementById(id);
 const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 const canvas = $("canvas"), ctx = canvas.getContext("2d");
@@ -108,12 +114,105 @@ async function load() {
       img.onerror = () => reject(new Error(`Could not load ${p.image}`));
       img.src = `/img/${encodeURIComponent(p.image)}`;
     })));
+    await restoreDraft();
     setTool("box");
     showPage(0);
   } catch (err) {
     setStatus(err.message, true);
   }
 }
+
+// ------------------------------------------------------------ draft
+// Unsent marks are saved on the server (draft.json in the review folder) a moment after each
+// change, so closing the tab or restarting serve loses nothing. Sending feedback clears it.
+
+const cleanNote = (n) => (n.type === "move"
+  ? { type: n.type, rect: { ...n.rect }, to: { ...n.to }, comment: n.comment || "" }
+  : { type: n.type, rect: { ...n.rect }, comment: n.comment || "" });
+
+async function restoreDraft() {
+  let draft = {};
+  try {
+    const res = await fetch("/api/draft");
+    if (res.ok) draft = await res.json();
+  } catch (err) { return; }  // no draft is fine
+  if (!draft.pages) return;
+  const byId = Object.fromEntries(state.pages.map((p) => [p.id, p]));
+  let marks = 0, comments = 0;
+  draft.pages.forEach((d) => {
+    const p = byId[d.id];
+    if (!p) return;
+    p.annotations = (d.annotations || []).map(cleanNote);
+    p.page_comment = d.page_comment || "";
+    marks += p.annotations.length;
+    comments += p.page_comment.trim() ? 1 : 0;
+  });
+  $("setComment").value = draft.set_comment || "";
+  if (draft.set_comment) comments += 1;
+  if (!marks && !comments) return;
+  const parts = [];
+  if (marks) parts.push(`${marks} mark${marks > 1 ? "s" : ""}`);
+  if (comments) parts.push(`${comments} comment${comments > 1 ? "s" : ""}`);
+  $("draftText").textContent = `Restored ${parts.join(" and ")} you had not sent.`;
+  $("draft").hidden = false;
+}
+
+function draftBody() {
+  savePageComment();
+  return {
+    set_comment: $("setComment").value,
+    pages: state.pages.map((p) => ({ id: p.id, page_comment: p.page_comment, annotations: p.annotations.map(cleanNote) })),
+  };
+}
+
+function scheduleDraft() {
+  if (state.sent) return;
+  $("draft").hidden = true;  // once the user works on, Discard would also remove the new work
+  state.draftDirty = true;
+  clearTimeout(state.draftTimer);
+  state.draftTimer = setTimeout(saveDraft, DRAFT_DELAY);
+}
+
+// Saves run one at a time, so an older save can never land after (and overwrite) a newer one.
+function saveDraft() {
+  state.draftChain = state.draftChain.then(saveDraftNow);
+  return state.draftChain;
+}
+
+async function saveDraftNow() {
+  if (state.sent || !state.draftDirty) return;
+  state.draftDirty = false;
+  try {
+    const res = await fetch("/api/draft", { method: "POST", headers: { "Content-Type": "application/json" },
+                                            body: JSON.stringify(draftBody()), keepalive: true });
+    if (!res.ok && res.status !== 409) throw new Error((await res.json()).error || res.statusText);
+    if (state.draftError) { state.draftError = false; setStatus(""); }
+  } catch (err) {
+    state.draftDirty = true;  // keep the leave warning on; the next change retries
+    state.draftError = true;
+    setStatus(`Draft not saved: ${err.message}`, true);
+  }
+}
+
+$("discard").addEventListener("click", () => {
+  if (!confirm("Remove the restored marks and comments?")) return;
+  state.pages.forEach((p) => { p.annotations = []; p.page_comment = ""; });
+  $("setComment").value = "";
+  $("pageComment").value = "";
+  $("draft").hidden = true;
+  state.selected = -1;
+  renderNotes();
+  renderPages();
+  draw();
+  scheduleDraft();
+});
+
+window.addEventListener("beforeunload", (ev) => {
+  if (state.sent || !state.draftDirty) return;
+  saveDraft();  // best effort; the browser also asks the user to stay
+  ev.preventDefault();
+  ev.returnValue = "";
+});
 
 function setStatus(text, isError) {
   $("status").textContent = text;
@@ -195,7 +294,7 @@ function renderNotes() {
     const text = document.createElement("textarea");
     text.value = n.comment;
     text.placeholder = n.type === "move" ? "Optional: why it should move" : "What should change here?";
-    text.oninput = () => { n.comment = text.value; };
+    text.oninput = () => { n.comment = text.value; scheduleDraft(); };
     text.onfocus = () => { state.selected = i; draw(); markSelectedCard(); };
     card.append(row, text);
     card.dataset.index = i;
@@ -216,6 +315,7 @@ function removeNote(i) {
   state.drag = null;
   notes().splice(i, 1);
   state.selected = -1;
+  scheduleDraft();
   renderNotes();
   renderPages();
   draw();
@@ -377,6 +477,7 @@ canvas.addEventListener("pointermove", (ev) => {
 canvas.addEventListener("pointerup", () => {
   const d = state.drag;
   state.drag = null;
+  if (d && d.kind !== "new") scheduleDraft();  // a moved region was dragged or resized
   if (!d || d.kind !== "new") { draw(); return; }
   const r = normRect(d.start, d.now);
   if (r.w < MIN_BOX || r.h < MIN_BOX) { draw(); return; }
@@ -388,6 +489,7 @@ canvas.addEventListener("pointerup", () => {
 
 function afterAdd() {
   state.selected = notes().length - 1;
+  scheduleDraft();
   renderNotes();
   renderPages();
   draw();
@@ -403,7 +505,8 @@ document.addEventListener("keydown", (ev) => {
   if (keys[ev.key.toLowerCase()]) { setTool(keys[ev.key.toLowerCase()]); return; }
   if ((ev.key === "Delete" || ev.key === "Backspace") && state.selected >= 0) { ev.preventDefault(); removeNote(state.selected); }
 });
-$("pageComment").addEventListener("input", savePageComment);
+$("pageComment").addEventListener("input", () => { savePageComment(); scheduleDraft(); });
+$("setComment").addEventListener("input", scheduleDraft);
 $("pageComment").addEventListener("change", renderPages);
 window.addEventListener("resize", () => { if (state.pages.length) { fitCanvas(); draw(); } });
 
@@ -433,6 +536,7 @@ $("done").addEventListener("click", async () => {
     return;
   }
   $("done").disabled = true;
+  clearTimeout(state.draftTimer);  // no autosave while the feedback is on its way
   setStatus("Sending…");
   const body = {
     set_comment: setComment,
@@ -448,10 +552,13 @@ $("done").addEventListener("click", async () => {
     const out = await res.json();
     if (!res.ok) throw new Error(out.error || res.statusText);
     state.sent = true;
+    clearTimeout(state.draftTimer);
+    $("draft").hidden = true;
     setStatus("Sent. The AI has your feedback; you can close this tab.");
   } catch (err) {
     $("done").disabled = false;
     setStatus(`Not sent: ${err.message}`, true);
+    if (state.draftDirty) scheduleDraft();  // keep the work safe until the next try
   }
 });
 

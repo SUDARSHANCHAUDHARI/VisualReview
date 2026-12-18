@@ -44,6 +44,8 @@ TOOL_NAME = "VisualReview"
 FORMAT_VERSION = 1
 PAGES_FILE = "pages.json"
 FEEDBACK_FILE = "feedback.json"
+DRAFT_FILE = "draft.json"  # marks not yet sent, so a closed tab or a restarted serve loses nothing
+MAX_DRAFT_BYTES = 8 * 1024 * 1024  # a draft carries marks and text only, no images
 ANNOTATOR_FILE = Path(__file__).resolve().parent / "annotator.html"
 MAX_BODY_BYTES = 256 * 1024 * 1024  # annotated full-page PNGs travel as base64
 MAX_PAGES = 64
@@ -271,6 +273,35 @@ def build_feedback(pages_doc: dict[str, Any], payload: Any, now: str | None = No
         "untouched_pages": [pid for pid in known if pid not in reviewed_ids],
     }
     return feedback, images
+
+
+def build_draft(pages_doc: dict[str, Any], payload: Any) -> dict[str, Any]:
+    """Validate the annotator's unsent marks. Same checks as feedback; pages with nothing are dropped."""
+    if not isinstance(payload, dict):
+        raise ReviewError("draft must be a JSON object")
+    known = {page["id"] for page in pages_doc.get("pages", [])}
+    posted = payload.get("pages", [])
+    if not isinstance(posted, list):
+        raise ReviewError("pages must be a list")
+    pages: list[dict[str, Any]] = []
+    for i, raw in enumerate(posted):
+        if not isinstance(raw, dict) or raw.get("id") not in known:
+            raise ReviewError(f"pages[{i}] has an unknown page id")
+        notes_raw = raw.get("annotations", [])
+        if not isinstance(notes_raw, list):
+            raise ReviewError(f"pages[{i}].annotations must be a list")
+        notes = [_annotation(note, j, f"pages[{i}]") for j, note in enumerate(notes_raw)]
+        page_comment = _text(raw.get("page_comment"), f"pages[{i}].page_comment")
+        if notes or page_comment:
+            pages.append({"id": raw["id"], "page_comment": page_comment, "annotations": notes})
+    return {"round": pages_doc.get("round", 1), "set_comment": _text(payload.get("set_comment"), "set_comment"), "pages": pages}
+
+
+def current_draft(pages_doc: dict[str, Any], draft: dict[str, Any] | None) -> dict[str, Any]:
+    """The saved draft if it belongs to this round (marks on older shots no longer fit), else {}."""
+    if not draft or draft.get("round") != pages_doc.get("round", 1):
+        return {}
+    return draft
 
 
 def merge_pages(existing: dict[str, Any] | None, captured: list[dict[str, Any]], base_url: str, size: tuple[int, int]) -> dict[str, Any]:
@@ -721,6 +752,8 @@ class ReviewServer(ThreadingHTTPServer):
         self.review_dir = review_dir
         self.feedback_path: Path | None = None
         self.done = threading.Event()
+        self.lock = threading.Lock()  # a late draft save must not recreate the draft after Done
+        self.sent = False  # set under the lock the moment feedback is saved (done is set after replying)
 
 
 class ReviewHandler(BaseHTTPRequestHandler):
@@ -774,6 +807,15 @@ class ReviewHandler(BaseHTTPRequestHandler):
                 self._send(200, ANNOTATOR_FILE.read_bytes(), "text/html; charset=utf-8")
             elif self.path == "/api/pages":
                 self._json(200, self._pages())
+            elif self.path == "/api/draft":
+                pages = self._pages()
+                try:
+                    # Re-validate: a hand-edited or old-format file must not break the annotator.
+                    draft = current_draft(pages, load_json(self.server.review_dir / DRAFT_FILE))
+                    draft = build_draft(pages, draft) if draft else {}
+                except ReviewError:
+                    draft = {}  # unreadable draft: start clean rather than block the review
+                self._json(200, draft)
             elif self.path.startswith("/img/"):
                 name = self.path[len("/img/"):].split("?", 1)[0]
                 allowed = {page["image"] for page in self._pages().get("pages", [])}
@@ -787,7 +829,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
             self._json(500, {"error": str(exc)})
 
     def do_POST(self) -> None:
-        if self.path != "/api/feedback":
+        if self.path not in ("/api/feedback", "/api/draft"):
             self._json(404, {"error": "not found"})
             return
         origin = self.headers.get("Origin")
@@ -799,26 +841,45 @@ class ReviewHandler(BaseHTTPRequestHandler):
         if self.server.done.is_set():
             self._json(409, {"error": "feedback already submitted"})
             return
+        limit = MAX_BODY_BYTES if self.path == "/api/feedback" else MAX_DRAFT_BYTES
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             length = -1
-        if length <= 0 or length > MAX_BODY_BYTES:
+        if length <= 0 or length > limit:
             self._json(413, {"error": "missing or oversized body"})
             return
         try:
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
-            feedback, images = build_feedback(self._pages(), payload, elements_for=self._elements)
-            for name, data in images.items():
-                (self.server.review_dir / name).write_bytes(data)
-            path = self.server.review_dir / FEEDBACK_FILE
-            write_json(path, feedback)
+            with self.server.lock:
+                if self.server.sent:
+                    self._json(409, {"error": "feedback already submitted"})
+                    return
+                if self.path == "/api/draft":
+                    self._save_draft(payload)
+                    return
+                feedback, images = build_feedback(self._pages(), payload, elements_for=self._elements)
+                for name, data in images.items():
+                    (self.server.review_dir / name).write_bytes(data)
+                path = self.server.review_dir / FEEDBACK_FILE
+                write_json(path, feedback)
+                (self.server.review_dir / DRAFT_FILE).unlink(missing_ok=True)  # sent, so nothing is pending
+                self.server.feedback_path = path
+                self.server.sent = True
         except (ReviewError, json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
             self._json(400, {"error": str(exc)})
             return
-        self.server.feedback_path = path
         self._json(200, {"ok": True, "feedback": str(path)})
         self.server.done.set()
+
+    def _save_draft(self, payload: Any) -> None:
+        draft = build_draft(self._pages(), payload)
+        path = self.server.review_dir / DRAFT_FILE
+        if draft["pages"] or draft["set_comment"]:
+            write_json(path, draft)
+        else:
+            path.unlink(missing_ok=True)  # everything was removed: nothing left to restore
+        self._json(200, {"ok": True})
 
 
 def open_browser(url: str) -> None:

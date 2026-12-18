@@ -56,6 +56,8 @@ The profile holds your session cookies, so keep it outside the repo. Capture tal
 
 Annotator tools: **Point** (P), **Box** (R), **Move** (M: cut a region and drag it where it should go; the corner resizes, Shift keeps the ratio), **Select** (V). Delete removes the selected mark.
 
+Marks are saved as you go (`draft.json` in the review folder). If the tab closes or `serve` stops before you press Done, run `serve` again and they come back; **Discard** clears them. Pressing Done removes the draft, and a re-capture (new round) leaves the old draft unused.
+
 Options: `--size 390x844` for a mobile viewport, `--full-page` to shoot the whole page height instead of just the viewport (up to 16000px), `--wait 5000` to wait longer after the page loads, `--timeout` and `--no-open` on `serve`. Set `VISUAL_REVIEW_CHROME` to use a specific Chrome binary.
 
 ### Feedback format

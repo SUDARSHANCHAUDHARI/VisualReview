@@ -43,6 +43,17 @@ python3 visual_review.py serve --dir .visual-review
 python3 visual_review.py capture --dir .visual-review --route /settings
 ```
 
+Pages behind a login: sign in once in a saved profile, then capture with it.
+
+```bash
+# Opens a normal Chrome window; sign in, then quit that Chrome (Cmd+Q)
+python3 visual_review.py login --profile ~/.visual-review/myapp --url http://localhost:3000/login
+
+python3 visual_review.py capture --dir .visual-review --base-url http://localhost:3000 --route /dashboard --profile ~/.visual-review/myapp
+```
+
+The profile holds your session cookies, so keep it outside the repo. Capture talks to Chrome over a private pipe, never an open port.
+
 Annotator tools: **Point** (P), **Box** (R), **Move** (M: cut a region and drag it where it should go; the corner resizes, Shift keeps the ratio), **Select** (V). Delete removes the selected mark.
 
 Options: `--size 390x844` for a mobile viewport, `--full-page` to shoot the whole page height instead of just the viewport (up to 16000px), `--wait 5000` to wait longer after the page loads, `--timeout` and `--no-open` on `serve`. Set `VISUAL_REVIEW_CHROME` to use a specific Chrome binary.

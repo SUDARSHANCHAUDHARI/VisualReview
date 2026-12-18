@@ -58,11 +58,13 @@ Annotator tools: **Point** (P), **Box** (R), **Move** (M: cut a region and drag 
 
 Marks are saved as you go (`draft.json` in the review folder). If the tab closes or `serve` stops before you press Done, run `serve` again and they come back; **Discard** clears them. Pressing Done removes the draft, and a re-capture (new round) leaves the old draft unused.
 
+Before and after: when you re-capture a page you reviewed, the shot you reviewed is kept as `<id>.prev.png`. **Before** (B) shows it with the marks you made on it, and the side panel lists those marks with **Fixed** / **Not fixed** buttons. Your verdicts go into `feedback.json` as `previous_round`.
+
 Options: `--size 390x844` for a mobile viewport, `--full-page` to shoot the whole page height instead of just the viewport (up to 16000px), `--wait 5000` to wait longer after the page loads, `--timeout` and `--no-open` on `serve`. Set `VISUAL_REVIEW_CHROME` to use a specific Chrome binary.
 
 ### Feedback format
 
-`feedback.json` lists only pages that have marks; the rest are named in `untouched_pages`. Each annotation has `n`, `type` (`point`, `box` or `move`), `rect` (and `to` for `move`) in screenshot pixels, and `comment`. When capture could map the page, each mark also gets `targets`: up to 3 page elements under it, best first (`selector`, `tag`, `text`, `rect`), from the `<id>.elements.json` map capture writes beside each shot. Targets are a best guess from box overlap and selectors are not always unique. A reviewed page with marks also gets `<id>.annotated.png` with the numbered marks drawn on (`annotated_image` is `null` for a page with only a page comment).
+`feedback.json` lists only pages you marked, commented on or judged; the rest are named in `untouched_pages`. Each annotation has `n`, `type` (`point`, `box` or `move`), `rect` (and `to` for `move`) in screenshot pixels, and `comment`. When capture could map the page, each mark also gets `targets`: up to 3 page elements under it, best first (`selector`, `tag`, `text`, `rect`), from the `<id>.elements.json` map capture writes beside each shot. Targets are a best guess from box overlap and selectors are not always unique. A reviewed page with marks also gets `<id>.annotated.png` with the numbered marks drawn on (`annotated_image` is `null` for a page with no new marks). A re-captured page you judged also gets `previous_round`: the `round` of the review and `results`, each old mark's `n`, `type`, `rect` (and `to`), `comment` and `status` (`fixed` or `not_fixed`). The full marks of every round stay in `feedback-round-N.json`.
 
 ## Requirements
 

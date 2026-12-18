@@ -20,6 +20,11 @@ python3 "$VR" capture --dir .visual-review --base-url http://localhost:3000 \
   --route / --route /settings [--size 390x844] [--full-page] [--wait 5000]
 ```
 
+Pages behind a login: if a shot shows the sign-in screen, ask the user to sign in once with
+`python3 "$VR" login --profile ~/.visual-review/<app> --url <sign-in URL>` (a normal Chrome
+window opens; they quit it with Cmd+Q when done), then add `--profile ~/.visual-review/<app>`
+to every capture. Never put the profile inside the repo: it holds their session cookies.
+
 Use `--full-page` when the user needs to review content below the first screen. `--wait` is
 the time after the page's load event (default 1500 ms); raise it if a page renders late. Check that `.visual-review/` is git-ignored
 (add it to `.git/info/exclude` if not, so tracked files stay untouched).

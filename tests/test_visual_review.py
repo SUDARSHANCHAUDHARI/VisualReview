@@ -230,7 +230,7 @@ class DevToolsTests(unittest.TestCase):
             {"id": 3, "result": {}},
         ])
         browser = vr.Chrome.__new__(vr.Chrome)  # skip launching a real Chrome
-        browser.pipe = pipe
+        browser.pipe, browser.saved_profile = pipe, None
         tools = browser.page()
         self.assertEqual([m["method"] for m in pipe.sent], ["Target.createTarget", "Target.attachToTarget", "Page.enable"])
         self.assertEqual(pipe.sent[1]["params"], {"targetId": "T1", "flatten": True})
@@ -240,14 +240,73 @@ class DevToolsTests(unittest.TestCase):
 
     def test_page_timeout_is_a_clear_error(self):
         browser = vr.Chrome.__new__(vr.Chrome)
-        browser.pipe = FakePipe([])
+        browser.pipe, browser.saved_profile = FakePipe([]), None
         with self.assertRaisesRegex(vr.ReviewError, "did not answer on its DevTools pipe"):
+            browser.page()
+
+    def test_profile_in_use_explains_how_to_fix(self):
+        class ExitedPipe(FakePipe):
+            def recv(self, _timeout):
+                raise vr.ReviewError("Chrome closed the DevTools pipe (it exited)")
+
+        browser = vr.Chrome.__new__(vr.Chrome)
+        browser.pipe, browser.saved_profile = ExitedPipe([]), Path("/tmp/profile")
+        with self.assertRaisesRegex(vr.ReviewError, "login window is still open"):
             browser.page()
 
     def test_wait_event_timeout_names_the_event(self):
         tools = vr.DevTools(FakePipe([{"method": "Other.event"}]))
         with self.assertRaisesRegex(vr.DevToolsTimeout, "Page.loadEventFired"):
             tools.wait_event("Page.loadEventFired", timeout=1)
+
+
+def fake_chrome(folder: Path, exit_code: int) -> str:
+    """An executable that stands in for Chrome and exits with the given code."""
+    path = folder / f"chrome-{exit_code}"
+    path.write_text(f"#!/bin/sh\nexit {exit_code}\n")
+    path.chmod(0o755)
+    return str(path)
+
+
+class ProfileTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.folder = Path(self.tmp.name)
+        self.old_env = os.environ.get("VISUAL_REVIEW_CHROME")
+
+    def tearDown(self):
+        if self.old_env is None:
+            os.environ.pop("VISUAL_REVIEW_CHROME", None)
+        else:
+            os.environ["VISUAL_REVIEW_CHROME"] = self.old_env
+        self.tmp.cleanup()
+
+    def test_close_keeps_a_saved_profile(self):
+        profile = self.folder / "profile"
+        profile.mkdir()
+        browser = vr.Chrome.__new__(vr.Chrome)
+        browser.proc, browser.pipe, browser.saved_profile, browser.profile = None, None, profile, str(profile)
+        browser.close()
+        self.assertTrue(profile.is_dir())
+
+    def test_capture_rejects_a_folder_that_is_not_a_profile(self):
+        empty = self.folder / "empty"
+        empty.mkdir()
+        code = vr.main(["capture", "--dir", str(self.folder / "review"), "--base-url", "http://127.0.0.1:9",
+                        "--route", "/", "--profile", str(empty)])
+        self.assertEqual(code, vr.EXIT_ERROR)
+        self.assertEqual(list(empty.iterdir()), [], "the folder must not be touched")
+
+    def test_login_reports_a_handed_off_chrome(self):
+        os.environ["VISUAL_REVIEW_CHROME"] = fake_chrome(self.folder, vr.CHROME_HANDED_OFF)
+        code = vr.main(["login", "--profile", str(self.folder / "p"), "--url", "http://127.0.0.1:9/"])
+        self.assertEqual(code, vr.EXIT_ERROR)
+
+    def test_login_ok_when_chrome_is_quit(self):
+        os.environ["VISUAL_REVIEW_CHROME"] = fake_chrome(self.folder, 0)
+        code = vr.main(["login", "--profile", str(self.folder / "p"), "--url", "http://127.0.0.1:9/"])
+        self.assertEqual(code, vr.EXIT_OK)
+        self.assertEqual((self.folder / "p").stat().st_mode & 0o777, 0o700)
 
 
 class FullPageTests(unittest.TestCase):

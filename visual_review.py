@@ -55,6 +55,8 @@ CHROME_CANDIDATES = (
 )
 MAX_FULL_HEIGHT = 16000  # px; longer pages are cut off so the annotator stays usable
 LOAD_TIMEOUT = 30  # s to wait for a page's load event before shooting it anyway
+CHROME_HANDED_OFF = 21  # Chrome's exit code when it passed its arguments to an instance already using the profile
+QUIT_KEYS = "Cmd+Q" if sys.platform == "darwin" else "Ctrl+Shift+Q"
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 DATA_URL_PREFIX = "data:image/png;base64,"
 EXIT_OK, EXIT_ERROR, EXIT_TIMEOUT = 0, 1, 2
@@ -344,12 +346,17 @@ class DevTools:
 
 
 class Chrome:
-    """A headless Chrome driven over a private DevTools pipe; process and temp profile removed on exit."""
+    """A headless Chrome driven over a private DevTools pipe.
 
-    def __init__(self, binary: str):
+    With `saved_profile` (a folder made by the login command) Chrome reuses its cookies and the
+    folder is kept; otherwise a throwaway profile is used and removed on exit.
+    """
+
+    def __init__(self, binary: str, saved_profile: Path | None = None):
         self.proc: subprocess.Popen[bytes] | None = None
         self.pipe: DevToolsPipe | None = None
-        self.profile = tempfile.mkdtemp(prefix="visual-review-chrome-")
+        self.saved_profile = saved_profile
+        self.profile = str(saved_profile) if saved_profile else tempfile.mkdtemp(prefix="visual-review-chrome-")
         try:
             to_chrome_r, to_chrome_w = os.pipe()
             from_chrome_r, from_chrome_w = os.pipe()
@@ -388,6 +395,11 @@ class Chrome:
             target = tools.call("Target.createTarget", timeout=20, url="about:blank")["targetId"]
         except DevToolsTimeout as exc:
             raise ReviewError("Chrome did not answer on its DevTools pipe within 20s") from exc
+        except ReviewError as exc:
+            if self.saved_profile:  # Chrome hands a profile that is already open to that window and exits
+                raise ReviewError(f"Chrome could not open profile {self.saved_profile} ({exc}); if the login "
+                                  f"window is still open, quit that Chrome ({QUIT_KEYS}) and retry") from exc
+            raise
         tools.session = tools.call("Target.attachToTarget", targetId=target, flatten=True)["sessionId"]
         tools.call("Page.enable")
         return tools
@@ -401,7 +413,8 @@ class Chrome:
                 self.proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
-        shutil.rmtree(self.profile, ignore_errors=True)
+        if not self.saved_profile:
+            shutil.rmtree(self.profile, ignore_errors=True)
 
     def __enter__(self) -> "Chrome":
         return self
@@ -468,6 +481,10 @@ def cmd_capture(args: argparse.Namespace) -> int:
         raise ReviewError("give at least one --route")
     if args.wait < 0:
         raise ReviewError("--wait cannot be negative")
+    profile = Path(args.profile).expanduser().resolve() if args.profile else None
+    if profile is not None and not (profile / "Local State").is_file():
+        # Any other folder would silently become a new, signed-out profile.
+        raise ReviewError(f"{profile} is not a Chrome profile; create it with the login command first")
     chrome = find_chrome()
 
     targets: list[tuple[str, str]] = []
@@ -489,7 +506,7 @@ def cmd_capture(args: argparse.Namespace) -> int:
 
     # Shoot everything into a staging folder first, so a failed page leaves the review untouched.
     captured: list[dict[str, Any]] = []
-    with tempfile.TemporaryDirectory(prefix="shots-", dir=out_dir) as staging, Chrome(chrome) as browser:
+    with tempfile.TemporaryDirectory(prefix="shots-", dir=out_dir) as staging, Chrome(chrome, profile) as browser:
         tools = browser.page()
         for route, url in targets:
             page_id = page_id_for(route)
@@ -509,6 +526,34 @@ def cmd_capture(args: argparse.Namespace) -> int:
         previous.replace(out_dir / f"feedback-round-{existing.get('round', 1)}.json")
     write_json(out_dir / PAGES_FILE, doc)
     print(json.dumps({"dir": str(out_dir), "round": doc["round"], "pages": [p["id"] for p in captured]}))
+    return EXIT_OK
+
+
+def cmd_login(args: argparse.Namespace) -> int:
+    """Open a normal Chrome window on a saved profile so the user can sign in once."""
+    profile = Path(args.profile).expanduser().resolve()
+    profile.mkdir(mode=0o700, parents=True, exist_ok=True)  # holds session cookies: owner only
+    chrome = find_chrome()
+    print(f"Sign in in the Chrome window that opened, then quit that Chrome ({QUIT_KEYS}).\nprofile: {profile}",
+          file=sys.stderr, flush=True)
+    proc = subprocess.Popen([chrome, f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check", args.url],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        proc.wait(timeout=args.timeout)
+    except (subprocess.TimeoutExpired, KeyboardInterrupt):
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        # Cookies set before the timeout are kept; the agent should check a capture.
+        print(json.dumps({"chrome_closed": False, "profile": str(profile)}))
+        return EXIT_TIMEOUT
+    if proc.returncode == CHROME_HANDED_OFF:
+        raise ReviewError(f"profile {profile} is already open in another Chrome; quit that Chrome and run login again")
+    if proc.returncode != 0:
+        raise ReviewError(f"Chrome exited with code {proc.returncode} before you could sign in")
+    print(json.dumps({"chrome_closed": True, "profile": str(profile)}))
     return EXIT_OK
 
 
@@ -660,7 +705,14 @@ def build_parser() -> argparse.ArgumentParser:
     cap.add_argument("--size", default="1440x900", help="viewport WIDTHxHEIGHT (default 1440x900)")
     cap.add_argument("--wait", type=int, default=1500, help="ms to wait after the page loads, before the shot (default 1500)")
     cap.add_argument("--full-page", action="store_true", help=f"shoot the whole page height (up to {MAX_FULL_HEIGHT}px), not just the viewport")
+    cap.add_argument("--profile", help="signed-in Chrome profile made by the login command, for pages behind a login")
     cap.set_defaults(func=cmd_capture)
+
+    log = sub.add_parser("login", help="open Chrome on a saved profile so you can sign in once")
+    log.add_argument("--profile", required=True, help="profile folder to create or reuse, e.g. ~/.visual-review/myapp (keep it out of the repo)")
+    log.add_argument("--url", required=True, help="the app's sign-in page")
+    log.add_argument("--timeout", type=int, default=1800, help="seconds to wait for you to quit Chrome (default 1800)")
+    log.set_defaults(func=cmd_login)
 
     srv = sub.add_parser("serve", help="open the annotator and wait for Done")
     srv.add_argument("--dir", required=True, help="review folder with pages.json")

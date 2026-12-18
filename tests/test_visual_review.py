@@ -3,7 +3,7 @@
 
 import base64
 import json
-import socket
+import os
 import struct
 import sys
 import tempfile
@@ -147,91 +147,105 @@ class MergePagesTests(unittest.TestCase):
         self.assertEqual(second["base_url"], "http://localhost:3001")
 
 
-def server_frame(payload: bytes, opcode: int = 0x1, fin: bool = True) -> bytes:
-    """An unmasked frame as Chrome would send it."""
-    first = (0x80 if fin else 0) | opcode
-    n = len(payload)
-    if n < 126:
-        return struct.pack(">BB", first, n) + payload
-    if n < 1 << 16:
-        return struct.pack(">BBH", first, 126, n) + payload
-    return struct.pack(">BBQ", first, 127, n) + payload
-
-
-class WebSocketTests(unittest.TestCase):
-    def test_encode_frame_lengths_and_mask(self):
-        mask = b"\x01\x02\x03\x04"
-        for size, header_len in ((5, 2), (300, 4), (70000, 10)):
-            payload = bytes(range(256)) * (size // 256) + bytes(size % 256)
-            frame = vr.encode_frame(payload, 0x1, mask)
-            self.assertEqual(frame[0], 0x81)
-            self.assertTrue(frame[1] & 0x80, "client frames must be masked")
-            body = frame[header_len + 4:]
-            self.assertEqual(frame[header_len:header_len + 4], mask)
-            self.assertEqual(bytes(b ^ mask[i % 4] for i, b in enumerate(body)), payload)
-
-    def test_recv_text_joins_fragments_and_answers_ping(self):
-        client, server = socket.socketpair()
+class DevToolsPipeTests(unittest.TestCase):
+    def test_recv_splits_on_nul_across_reads(self):
+        r, w = os.pipe()
+        pipe = vr.DevToolsPipe(r, w)
         try:
-            big = ("x" * 70000).encode()
-            data = server_frame(b"hello ", fin=False) + server_frame(b"ping!", opcode=0x9) + server_frame(big, opcode=0x0)
-            writer = threading.Thread(target=server.sendall, args=(data,))  # 70 KB exceeds the socket buffer
-            writer.start()
-            ws = vr.WebSocket(client)
-            self.assertEqual(ws.recv_text(), "hello " + "x" * 70000)
+            big = "x" * 200000
+            writer = threading.Thread(target=os.write, args=(w, b'{"id": 1}\0{"big": "' + big.encode() + b'"}\0'))
+            writer.start()  # 200 KB exceeds the pipe buffer
+            self.assertEqual(pipe.recv(5), {"id": 1})
+            self.assertEqual(pipe.recv(5), {"big": big})
             writer.join(timeout=5)
-            pong = server.recv(64)
-            self.assertEqual(pong[0], 0x8A)
         finally:
-            client.close()
-            server.close()
+            pipe.close()
 
-    def test_close_frame_raises(self):
-        client, server = socket.socketpair()
+    def test_send_appends_nul(self):
+        r, w = os.pipe()
+        pipe = vr.DevToolsPipe(r, w)
         try:
-            server.sendall(server_frame(b"", opcode=0x8))
-            with self.assertRaises(vr.ReviewError):
-                vr.WebSocket(client).recv_text()
+            pipe.send({"id": 7, "method": "X"})
+            self.assertEqual(os.read(r, 100), b'{"id": 7, "method": "X"}\0')
         finally:
-            client.close()
-            server.close()
+            pipe.close()
+
+    def test_send_to_closed_reader_says_chrome_exited(self):
+        r, w = os.pipe()
+        os.close(r)
+        pipe = vr.DevToolsPipe(os.dup(w), w)
+        try:
+            with self.assertRaisesRegex(vr.ReviewError, "exited"):
+                pipe.send({"id": 1})
+        finally:
+            pipe.close()
+
+    def test_timeout_and_eof(self):
+        r, w = os.pipe()
+        pipe = vr.DevToolsPipe(r, w)
+        with self.assertRaises(vr.DevToolsTimeout):
+            pipe.recv(0.05)
+        os.close(w)
+        with self.assertRaisesRegex(vr.ReviewError, "exited"):
+            pipe.recv(1)
+        os.close(r)
 
 
-class FakeWebSocket:
-    """Replays scripted DevTools messages; raises socket.timeout when the script runs out."""
+class FakePipe:
+    """Replays scripted DevTools messages; times out when the script runs out."""
 
     def __init__(self, replies):
         self.replies = list(replies)
         self.sent = []
-        self.sock = self
 
-    def settimeout(self, _seconds):
-        return None
+    def send(self, message):
+        self.sent.append(message)
 
-    def send_text(self, text):
-        self.sent.append(json.loads(text))
-
-    def recv_text(self):
+    def recv(self, _timeout):
         if not self.replies:
-            raise socket.timeout()
-        return json.dumps(self.replies.pop(0))
+            raise vr.DevToolsTimeout("no reply")
+        return self.replies.pop(0)
 
 
 class DevToolsTests(unittest.TestCase):
     def test_call_buffers_events_until_its_reply(self):
-        ws = FakeWebSocket([{"method": "Page.loadEventFired", "params": {}}, {"id": 1, "result": {"ok": True}}])
-        tools = vr.DevTools(ws)
+        pipe = FakePipe([{"method": "Page.loadEventFired", "params": {}}, {"id": 1, "result": {"ok": True}}])
+        tools = vr.DevTools(pipe)
+        tools.session = "S1"
         self.assertEqual(tools.call("Page.navigate", url="x"), {"ok": True})
-        self.assertEqual(ws.sent[0]["method"], "Page.navigate")
+        self.assertEqual(pipe.sent[0]["method"], "Page.navigate")
+        self.assertEqual(pipe.sent[0]["sessionId"], "S1")
         self.assertEqual(tools.wait_event("Page.loadEventFired", timeout=1)["method"], "Page.loadEventFired")
 
     def test_call_error_raises(self):
-        tools = vr.DevTools(FakeWebSocket([{"id": 1, "error": {"message": "nope"}}]))
+        tools = vr.DevTools(FakePipe([{"id": 1, "error": {"message": "nope"}}]))
         with self.assertRaisesRegex(vr.ReviewError, "Page.navigate failed: nope"):
             tools.call("Page.navigate")
 
+    def test_page_attaches_and_uses_the_session(self):
+        pipe = FakePipe([
+            {"id": 1, "result": {"targetId": "T1"}},
+            {"method": "Target.attachedToTarget", "params": {}},
+            {"id": 2, "result": {"sessionId": "S9"}},
+            {"id": 3, "result": {}},
+        ])
+        browser = vr.Chrome.__new__(vr.Chrome)  # skip launching a real Chrome
+        browser.pipe = pipe
+        tools = browser.page()
+        self.assertEqual([m["method"] for m in pipe.sent], ["Target.createTarget", "Target.attachToTarget", "Page.enable"])
+        self.assertEqual(pipe.sent[1]["params"], {"targetId": "T1", "flatten": True})
+        self.assertNotIn("sessionId", pipe.sent[1])
+        self.assertEqual(pipe.sent[2]["sessionId"], "S9")
+        self.assertEqual(tools.session, "S9")
+
+    def test_page_timeout_is_a_clear_error(self):
+        browser = vr.Chrome.__new__(vr.Chrome)
+        browser.pipe = FakePipe([])
+        with self.assertRaisesRegex(vr.ReviewError, "did not answer on its DevTools pipe"):
+            browser.page()
+
     def test_wait_event_timeout_names_the_event(self):
-        tools = vr.DevTools(FakeWebSocket([{"method": "Other.event"}]))
+        tools = vr.DevTools(FakePipe([{"method": "Other.event"}]))
         with self.assertRaisesRegex(vr.DevToolsTimeout, "Page.loadEventFired"):
             tools.wait_event("Page.loadEventFired", timeout=1)
 

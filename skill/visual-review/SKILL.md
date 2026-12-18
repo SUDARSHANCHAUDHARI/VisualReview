@@ -1,0 +1,62 @@
+---
+name: visual-review
+description: Visual review loop for a web app. Screenshot its pages, let the user mark them up in a browser annotator (point, box, drag a region to where it should go, page and whole-set comments), wait for Done, then change the code to match and re-shoot only the changed pages for the next round. Triggers on "let me mark it up", "visual review", "annotate the UI", "review the pages with me", "I'll show you what to change". NOT FOR desktop or mobile apps (web pages only) or pixel-diff regression checks.
+---
+
+# Visual review loop
+
+Tool: `visual_review.py` in the VisualReview repo (stdlib Python, needs Chrome).
+Set `VR` to its full path, e.g. `~/SUDARSHAN_CODE/sudarshan_repos/Tools/VisualReview/visual_review.py`.
+
+## 1. Capture
+
+1. Start the app's dev server yourself and confirm it answers (`curl -sf <url>`).
+2. List the routes the user named. If none were named, use the pages the app really has
+   (router files, links on the home page). Never invent routes. At most 64.
+3. Shoot them into `.visual-review/` at the repo root:
+
+```bash
+python3 "$VR" capture --dir .visual-review --base-url http://localhost:3000 \
+  --route / --route /settings [--size 390x844] [--wait 5000]
+```
+
+Raise `--wait` if a page needs longer to render. Check that `.visual-review/` is git-ignored
+(add it to `.git/info/exclude` if not, so tracked files stay untouched).
+
+## 2. Wait for the user
+
+```bash
+python3 "$VR" serve --dir .visual-review
+```
+
+It opens the annotator and blocks until the user presses Done (exit 0) or the timeout passes
+(exit 2, default one hour). Always run it in the background and act when it exits: a
+foreground shell call is cut off long before the user finishes, and the marks in the tab
+are lost if the server dies. Tell the user the annotator is open and you are waiting.
+
+## 3. Read the feedback
+
+`.visual-review/feedback.json`:
+
+- `set_comment`: applies to every page (shared components, global styles).
+- `pages[]`: only pages with marks. Each has `page_comment`, `image` (clean shot),
+  `annotated_image` (shot with numbered marks; `null` when the page has only a page
+  comment), and `annotations[]`:
+  - `point`: `rect.x/y` is the spot; `comment` says what to change.
+  - `box`: `rect` is the area; `comment` says what to change.
+  - `move`: the region at `rect` should end up at `to` (position and size, in screenshot
+    pixels). The comment is optional; the move itself is the request.
+- `untouched_pages`: ids with no feedback. Leave those pages alone.
+
+Open `annotated_image` (when set) to see the marks in context. Coordinates are screenshot pixels at
+the capture size in `pages.json`. Turn a `move` into a real layout change (order, flex/grid
+placement, spacing), not absolute positioning, unless the page already lays out that way.
+
+## 4. Change, verify, re-shoot
+
+1. Make the changes. Run the repo's own checks.
+2. Re-capture only the pages you changed (same `--dir`, same routes). Ids stay the same, the
+   round number goes up, and the old feedback is kept as `feedback-round-N.json`.
+3. Look at the new shots yourself before handing back. Then report per mark: done, or why not.
+4. Run `serve` again for the next round. Stop when the user says it is done, in chat or in
+   the whole-set comment, or lets `serve` time out.

@@ -20,26 +20,25 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
-import hashlib
+import fcntl
 import json
 import math
 import os
 import re
+import select
 import shutil
-import socket
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-import urllib.request
 import webbrowser
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin
 
 TOOL_NAME = "VisualReview"
 FORMAT_VERSION = 1
@@ -56,7 +55,6 @@ CHROME_CANDIDATES = (
 )
 MAX_FULL_HEIGHT = 16000  # px; longer pages are cut off so the annotator stays usable
 LOAD_TIMEOUT = 30  # s to wait for a page's load event before shooting it anyway
-WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"  # RFC 6455 handshake constant
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 DATA_URL_PREFIX = "data:image/png;base64,"
 EXIT_OK, EXIT_ERROR, EXIT_TIMEOUT = 0, 1, 2
@@ -255,105 +253,56 @@ def find_chrome() -> str:
     raise ReviewError("no Chrome found; install Chrome or set VISUAL_REVIEW_CHROME")
 
 
-def encode_frame(payload: bytes, opcode: int, mask: bytes) -> bytes:
-    """One final, masked client WebSocket frame (RFC 6455 section 5.2)."""
-    length = len(payload)
-    if length < 126:
-        header = struct.pack(">BB", 0x80 | opcode, 0x80 | length)
-    elif length < 1 << 16:
-        header = struct.pack(">BBH", 0x80 | opcode, 0x80 | 126, length)
-    else:
-        header = struct.pack(">BBQ", 0x80 | opcode, 0x80 | 127, length)
-    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-    return header + mask + masked
+class DevToolsPipe:
+    """Chrome's --remote-debugging-pipe transport: NUL-separated JSON messages on two pipes.
 
+    Only this process holds the pipe ends, so nothing else on the machine can drive the browser.
+    """
 
-class WebSocket:
-    """Just enough of a WebSocket client to talk to Chrome DevTools: text messages, ping, close."""
+    def __init__(self, read_fd: int, write_fd: int):
+        self.read_fd = read_fd
+        self.write_fd = write_fd
+        self.buf = bytearray()
 
-    def __init__(self, sock: socket.socket, buffered: bytes = b""):
-        self.sock = sock
-        self.buf = buffered
+    def send(self, message: dict[str, Any]) -> None:
+        data = memoryview(json.dumps(message).encode("utf-8") + b"\0")
+        try:
+            while data:
+                data = data[os.write(self.write_fd, data):]
+        except BrokenPipeError as exc:
+            raise ReviewError("Chrome closed the DevTools pipe (it exited)") from exc
 
-    @classmethod
-    def connect(cls, url: str, timeout: float) -> "WebSocket":
-        parts = urlparse(url)
-        if parts.scheme != "ws" or not parts.hostname or not parts.port:
-            raise ReviewError(f"unexpected DevTools address: {url}")
-        sock = socket.create_connection((parts.hostname, parts.port), timeout=timeout)
-        key = base64.b64encode(os.urandom(16)).decode()
-        request = (
-            f"GET {parts.path} HTTP/1.1\r\nHost: {parts.hostname}:{parts.port}\r\n"
-            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
-        )
-        sock.sendall(request.encode())
-        head = b""
-        while b"\r\n\r\n" not in head:
-            chunk = sock.recv(4096)
+    def recv(self, timeout: float) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout
+        end = self.buf.find(b"\0")
+        while end < 0:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([self.read_fd], [], [], remaining)[0]:
+                raise DevToolsTimeout("no reply")
+            chunk = os.read(self.read_fd, 1 << 20)
             if not chunk:
-                raise ReviewError("DevTools closed the connection during the handshake")
-            head += chunk
-        head, _, rest = head.partition(b"\r\n\r\n")
-        lines = head.decode("latin-1").split("\r\n")
-        expected = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
-        accept = next((l.split(":", 1)[1].strip() for l in lines[1:] if l.lower().startswith("sec-websocket-accept:")), "")
-        if " 101 " not in lines[0] + " " or accept != expected:
-            raise ReviewError(f"DevTools refused the WebSocket upgrade: {lines[0]}")
-        return cls(sock, rest)
-
-    def _read(self, n: int) -> bytes:
-        while len(self.buf) < n:
-            chunk = self.sock.recv(max(65536, n - len(self.buf)))
-            if not chunk:
-                raise ReviewError("DevTools connection closed")
+                raise ReviewError("Chrome closed the DevTools pipe (it exited)")
+            searched = len(self.buf)  # only scan the new bytes; screenshots can be tens of MB
             self.buf += chunk
-        data, self.buf = self.buf[:n], self.buf[n:]
-        return data
-
-    def _send(self, payload: bytes, opcode: int) -> None:
-        self.sock.sendall(encode_frame(payload, opcode, os.urandom(4)))
-
-    def send_text(self, text: str) -> None:
-        self._send(text.encode("utf-8"), 0x1)
-
-    def recv_text(self) -> str:
-        parts: list[bytes] = []
-        while True:
-            first, second = self._read(2)
-            fin, opcode, length = first & 0x80, first & 0x0F, second & 0x7F
-            if length == 126:
-                (length,) = struct.unpack(">H", self._read(2))
-            elif length == 127:
-                (length,) = struct.unpack(">Q", self._read(8))
-            mask = self._read(4) if second & 0x80 else b""
-            payload = self._read(length)
-            if mask:
-                payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-            if opcode == 0x9:
-                self._send(payload, 0xA)
-                continue
-            if opcode == 0xA:
-                continue
-            if opcode == 0x8:
-                raise ReviewError("DevTools closed the connection")
-            parts.append(payload)
-            if fin:
-                return b"".join(parts).decode("utf-8")
+            end = self.buf.find(b"\0", searched)
+        raw = bytes(self.buf[:end])
+        del self.buf[:end + 1]
+        return json.loads(raw)
 
     def close(self) -> None:
-        try:
-            self._send(b"", 0x8)
-        except OSError:
-            pass
-        self.sock.close()
+        for fd in (self.read_fd, self.write_fd):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 class DevTools:
-    """Chrome DevTools Protocol calls over one page target."""
+    """Chrome DevTools Protocol calls. With a session id set, calls go to that page."""
 
-    def __init__(self, ws: WebSocket):
-        self.ws = ws
+    def __init__(self, transport: Any):
+        self.transport = transport
+        self.session: str | None = None
         self.next_id = 0
         self.events: list[dict[str, Any]] = []
 
@@ -361,16 +310,18 @@ class DevTools:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise DevToolsTimeout(f"timed out waiting for {waiting_for}")
-        self.ws.sock.settimeout(remaining)
         try:
-            return json.loads(self.ws.recv_text())
-        except socket.timeout as exc:
+            return self.transport.recv(remaining)
+        except DevToolsTimeout as exc:
             raise DevToolsTimeout(f"timed out waiting for {waiting_for}") from exc
 
     def call(self, method: str, timeout: float = 60, **params: Any) -> dict[str, Any]:
         self.next_id += 1
         call_id = self.next_id
-        self.ws.send_text(json.dumps({"id": call_id, "method": method, "params": params}))
+        message: dict[str, Any] = {"id": call_id, "method": method, "params": params}
+        if self.session:
+            message["sessionId"] = self.session
+        self.transport.send(message)
         deadline = time.monotonic() + timeout
         while True:
             msg = self._message(deadline, f"Chrome to answer {method}")
@@ -393,40 +344,57 @@ class DevTools:
 
 
 class Chrome:
-    """A Chrome process with a DevTools port, closed (and its temp profile removed) on exit."""
+    """A headless Chrome driven over a private DevTools pipe; process and temp profile removed on exit."""
 
     def __init__(self, binary: str):
         self.proc: subprocess.Popen[bytes] | None = None
+        self.pipe: DevToolsPipe | None = None
         self.profile = tempfile.mkdtemp(prefix="visual-review-chrome-")
         try:
-            port_file = Path(self.profile) / "DevToolsActivePort"
-            args = [binary, "--headless=new", "--hide-scrollbars", "--remote-debugging-port=0",
+            to_chrome_r, to_chrome_w = os.pipe()
+            from_chrome_r, from_chrome_w = os.pipe()
+            self.pipe = DevToolsPipe(from_chrome_r, to_chrome_w)  # our ends; closed by close()
+            # Chrome's ends move to fd >= 10 (close-on-exec), clear of stdio and of fds 3/4, so the
+            # child's stdio setup cannot overwrite them and dup2 below never copies an fd onto itself.
+            chrome_read = fcntl.fcntl(to_chrome_r, fcntl.F_DUPFD_CLOEXEC, 10)
+            os.close(to_chrome_r)
+            chrome_write = fcntl.fcntl(from_chrome_w, fcntl.F_DUPFD_CLOEXEC, 10)
+            os.close(from_chrome_w)
+
+            def wire_pipes() -> None:  # runs in the child: Chrome reads fd 3 and writes fd 4
+                os.dup2(chrome_read, 3, inheritable=True)
+                os.dup2(chrome_write, 4, inheritable=True)
+
+            args = [binary, "--headless=new", "--hide-scrollbars", "--remote-debugging-pipe",
                     f"--user-data-dir={self.profile}", "--no-first-run", "--no-default-browser-check", "about:blank"]
-            self.proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            deadline = time.monotonic() + 20
-            while not port_file.is_file() or not port_file.read_text().strip():
-                if self.proc.poll() is not None or time.monotonic() > deadline:
-                    raise ReviewError("Chrome exited or did not open a DevTools port within 20s")
-                time.sleep(0.1)
             try:
-                self.port = int(port_file.read_text().split()[0])
-            except ValueError as exc:
-                raise ReviewError("Chrome wrote an unreadable DevToolsActivePort file") from exc
+                # close_fds stays off so fds 3 and 4 survive exec. Fds Python opened are
+                # non-inheritable (PEP 446); an fd this process inherited inheritable at startup
+                # would also reach Chrome, which exits as soon as the pipe closes.
+                self.proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                             close_fds=False, preexec_fn=wire_pipes)
+            finally:
+                os.close(chrome_read)
+                os.close(chrome_write)
         except BaseException:
             self.close()
             raise
 
-    def page(self, timeout: float = 60) -> DevTools:
-        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/json/list", timeout=10) as res:
-            targets = json.load(res)
-        page = next((t for t in targets if t.get("type") == "page"), None)
-        if page is None:
-            raise ReviewError("Chrome has no page to drive")
-        tools = DevTools(WebSocket.connect(page["webSocketDebuggerUrl"], timeout))
+    def page(self) -> DevTools:
+        """Attach to a fresh page target and return a DevTools bound to it."""
+        assert self.pipe is not None
+        tools = DevTools(self.pipe)
+        try:
+            target = tools.call("Target.createTarget", timeout=20, url="about:blank")["targetId"]
+        except DevToolsTimeout as exc:
+            raise ReviewError("Chrome did not answer on its DevTools pipe within 20s") from exc
+        tools.session = tools.call("Target.attachToTarget", targetId=target, flatten=True)["sessionId"]
         tools.call("Page.enable")
         return tools
 
     def close(self) -> None:
+        if self.pipe is not None:
+            self.pipe.close()
         if self.proc is not None and self.proc.poll() is None:
             self.proc.terminate()
             try:
@@ -531,7 +499,6 @@ def cmd_capture(args: argparse.Namespace) -> int:
             screenshot(tools, url, shot, size, args.wait, args.full_page)
             width, height = png_size(shot.read_bytes())
             captured.append({"id": page_id, "name": route, "url": url, "image": image, "width": width, "height": height})
-        tools.ws.close()
         doc = merge_pages(existing, captured, base_url, size)
         for page in captured:
             (Path(staging) / page["image"]).replace(out_dir / page["image"])

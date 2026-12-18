@@ -20,30 +20,33 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+import hashlib
 import json
 import math
 import os
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.request
 import webbrowser
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 TOOL_NAME = "VisualReview"
 FORMAT_VERSION = 1
 PAGES_FILE = "pages.json"
 FEEDBACK_FILE = "feedback.json"
 ANNOTATOR_FILE = Path(__file__).resolve().parent / "annotator.html"
-MAX_BODY_BYTES = 64 * 1024 * 1024
+MAX_BODY_BYTES = 256 * 1024 * 1024  # annotated full-page PNGs travel as base64
 MAX_PAGES = 64
 ANNOTATION_TYPES = ("point", "box", "move")
 CHROME_CANDIDATES = (
@@ -51,6 +54,9 @@ CHROME_CANDIDATES = (
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
 )
+MAX_FULL_HEIGHT = 16000  # px; longer pages are cut off so the annotator stays usable
+LOAD_TIMEOUT = 30  # s to wait for a page's load event before shooting it anyway
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"  # RFC 6455 handshake constant
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 DATA_URL_PREFIX = "data:image/png;base64,"
 EXIT_OK, EXIT_ERROR, EXIT_TIMEOUT = 0, 1, 2
@@ -58,6 +64,10 @@ EXIT_OK, EXIT_ERROR, EXIT_TIMEOUT = 0, 1, 2
 
 class ReviewError(Exception):
     """A user-facing error: bad input, missing browser, unreadable folder."""
+
+
+class DevToolsTimeout(ReviewError):
+    """Chrome sent nothing we were waiting for before the deadline."""
 
 
 # ---------------------------------------------------------------- pure helpers
@@ -245,35 +255,221 @@ def find_chrome() -> str:
     raise ReviewError("no Chrome found; install Chrome or set VISUAL_REVIEW_CHROME")
 
 
-def screenshot(chrome: str, url: str, out: Path, size: tuple[int, int], wait_ms: int) -> None:
-    """One headless Chrome run per page, in a throwaway profile so it never touches a running browser.
+def encode_frame(payload: bytes, opcode: int, mask: bytes) -> bytes:
+    """One final, masked client WebSocket frame (RFC 6455 section 5.2)."""
+    length = len(payload)
+    if length < 126:
+        header = struct.pack(">BB", 0x80 | opcode, 0x80 | length)
+    elif length < 1 << 16:
+        header = struct.pack(">BBH", 0x80 | opcode, 0x80 | 126, length)
+    else:
+        header = struct.pack(">BBQ", 0x80 | opcode, 0x80 | 127, length)
+    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    return header + mask + masked
 
-    `out` must be a fresh path; the caller moves it into place only once every page succeeded.
-    """
-    profile = tempfile.mkdtemp(prefix="visual-review-chrome-")
-    try:
-        cmd = [
-            chrome,
-            "--headless=new",
-            "--disable-gpu",
-            "--hide-scrollbars",
-            "--no-first-run",
-            "--no-default-browser-check",
-            f"--user-data-dir={profile}",
-            f"--window-size={size[0]},{size[1]}",
-            f"--virtual-time-budget={wait_ms}",
-            f"--screenshot={out}",
-            url,
-        ]
+
+class WebSocket:
+    """Just enough of a WebSocket client to talk to Chrome DevTools: text messages, ping, close."""
+
+    def __init__(self, sock: socket.socket, buffered: bytes = b""):
+        self.sock = sock
+        self.buf = buffered
+
+    @classmethod
+    def connect(cls, url: str, timeout: float) -> "WebSocket":
+        parts = urlparse(url)
+        if parts.scheme != "ws" or not parts.hostname or not parts.port:
+            raise ReviewError(f"unexpected DevTools address: {url}")
+        sock = socket.create_connection((parts.hostname, parts.port), timeout=timeout)
+        key = base64.b64encode(os.urandom(16)).decode()
+        request = (
+            f"GET {parts.path} HTTP/1.1\r\nHost: {parts.hostname}:{parts.port}\r\n"
+            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        )
+        sock.sendall(request.encode())
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise ReviewError("DevTools closed the connection during the handshake")
+            head += chunk
+        head, _, rest = head.partition(b"\r\n\r\n")
+        lines = head.decode("latin-1").split("\r\n")
+        expected = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
+        accept = next((l.split(":", 1)[1].strip() for l in lines[1:] if l.lower().startswith("sec-websocket-accept:")), "")
+        if " 101 " not in lines[0] + " " or accept != expected:
+            raise ReviewError(f"DevTools refused the WebSocket upgrade: {lines[0]}")
+        return cls(sock, rest)
+
+    def _read(self, n: int) -> bytes:
+        while len(self.buf) < n:
+            chunk = self.sock.recv(max(65536, n - len(self.buf)))
+            if not chunk:
+                raise ReviewError("DevTools connection closed")
+            self.buf += chunk
+        data, self.buf = self.buf[:n], self.buf[n:]
+        return data
+
+    def _send(self, payload: bytes, opcode: int) -> None:
+        self.sock.sendall(encode_frame(payload, opcode, os.urandom(4)))
+
+    def send_text(self, text: str) -> None:
+        self._send(text.encode("utf-8"), 0x1)
+
+    def recv_text(self) -> str:
+        parts: list[bytes] = []
+        while True:
+            first, second = self._read(2)
+            fin, opcode, length = first & 0x80, first & 0x0F, second & 0x7F
+            if length == 126:
+                (length,) = struct.unpack(">H", self._read(2))
+            elif length == 127:
+                (length,) = struct.unpack(">Q", self._read(8))
+            mask = self._read(4) if second & 0x80 else b""
+            payload = self._read(length)
+            if mask:
+                payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+            if opcode == 0x9:
+                self._send(payload, 0xA)
+                continue
+            if opcode == 0xA:
+                continue
+            if opcode == 0x8:
+                raise ReviewError("DevTools closed the connection")
+            parts.append(payload)
+            if fin:
+                return b"".join(parts).decode("utf-8")
+
+    def close(self) -> None:
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
-        except subprocess.TimeoutExpired as exc:
-            raise ReviewError(f"Chrome timed out on {url}") from exc
-        if not out.is_file():
-            detail = (result.stderr or result.stdout).strip().splitlines()[-1:] or ["no output"]
-            raise ReviewError(f"Chrome wrote no screenshot for {url} (exit {result.returncode}): {detail[0]}")
-    finally:
-        shutil.rmtree(profile, ignore_errors=True)
+            self._send(b"", 0x8)
+        except OSError:
+            pass
+        self.sock.close()
+
+
+class DevTools:
+    """Chrome DevTools Protocol calls over one page target."""
+
+    def __init__(self, ws: WebSocket):
+        self.ws = ws
+        self.next_id = 0
+        self.events: list[dict[str, Any]] = []
+
+    def _message(self, deadline: float, waiting_for: str) -> dict[str, Any]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise DevToolsTimeout(f"timed out waiting for {waiting_for}")
+        self.ws.sock.settimeout(remaining)
+        try:
+            return json.loads(self.ws.recv_text())
+        except socket.timeout as exc:
+            raise DevToolsTimeout(f"timed out waiting for {waiting_for}") from exc
+
+    def call(self, method: str, timeout: float = 60, **params: Any) -> dict[str, Any]:
+        self.next_id += 1
+        call_id = self.next_id
+        self.ws.send_text(json.dumps({"id": call_id, "method": method, "params": params}))
+        deadline = time.monotonic() + timeout
+        while True:
+            msg = self._message(deadline, f"Chrome to answer {method}")
+            if msg.get("id") == call_id:
+                if "error" in msg:
+                    raise ReviewError(f"{method} failed: {msg['error'].get('message', msg['error'])}")
+                return msg.get("result", {})
+            if "method" in msg:
+                self.events.append(msg)
+
+    def wait_event(self, name: str, timeout: float) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout
+        while True:
+            for i, event in enumerate(self.events):
+                if event["method"] == name:
+                    return self.events.pop(i)
+            msg = self._message(deadline, name)
+            if "method" in msg:
+                self.events.append(msg)
+
+
+class Chrome:
+    """A Chrome process with a DevTools port, closed (and its temp profile removed) on exit."""
+
+    def __init__(self, binary: str):
+        self.proc: subprocess.Popen[bytes] | None = None
+        self.profile = tempfile.mkdtemp(prefix="visual-review-chrome-")
+        try:
+            port_file = Path(self.profile) / "DevToolsActivePort"
+            args = [binary, "--headless=new", "--hide-scrollbars", "--remote-debugging-port=0",
+                    f"--user-data-dir={self.profile}", "--no-first-run", "--no-default-browser-check", "about:blank"]
+            self.proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            deadline = time.monotonic() + 20
+            while not port_file.is_file() or not port_file.read_text().strip():
+                if self.proc.poll() is not None or time.monotonic() > deadline:
+                    raise ReviewError("Chrome exited or did not open a DevTools port within 20s")
+                time.sleep(0.1)
+            try:
+                self.port = int(port_file.read_text().split()[0])
+            except ValueError as exc:
+                raise ReviewError("Chrome wrote an unreadable DevToolsActivePort file") from exc
+        except BaseException:
+            self.close()
+            raise
+
+    def page(self, timeout: float = 60) -> DevTools:
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/json/list", timeout=10) as res:
+            targets = json.load(res)
+        page = next((t for t in targets if t.get("type") == "page"), None)
+        if page is None:
+            raise ReviewError("Chrome has no page to drive")
+        tools = DevTools(WebSocket.connect(page["webSocketDebuggerUrl"], timeout))
+        tools.call("Page.enable")
+        return tools
+
+    def close(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        shutil.rmtree(self.profile, ignore_errors=True)
+
+    def __enter__(self) -> "Chrome":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+
+def full_page_height(metrics: dict[str, Any], viewport_height: int) -> int:
+    """Document height from Page.getLayoutMetrics, at least the viewport and at most MAX_FULL_HEIGHT."""
+    content = metrics.get("cssContentSize") or metrics.get("contentSize") or {}
+    height = math.ceil(float(content.get("height", viewport_height)))
+    return max(viewport_height, min(height, MAX_FULL_HEIGHT))
+
+
+def screenshot(tools: DevTools, url: str, out: Path, size: tuple[int, int], wait_ms: int, full_page: bool) -> None:
+    """Load `url` in the page at the given viewport and write a PNG to `out` (a fresh staging path)."""
+    width, height = size
+    tools.call("Emulation.setDeviceMetricsOverride", width=width, height=height, deviceScaleFactor=1, mobile=False)
+    tools.events.clear()
+    nav = tools.call("Page.navigate", url=url)
+    if nav.get("errorText"):
+        raise ReviewError(f"cannot load {url}: {nav['errorText']}")
+    try:
+        tools.wait_event("Page.loadEventFired", timeout=LOAD_TIMEOUT)
+    except DevToolsTimeout:
+        # One stuck resource should not cost the review: shoot what has rendered so far.
+        print(f"warning: {url} did not finish loading within {LOAD_TIMEOUT}s; shooting it as it is", file=sys.stderr)
+    time.sleep(wait_ms / 1000)
+    params: dict[str, Any] = {"format": "png"}
+    if full_page:
+        shot_height = full_page_height(tools.call("Page.getLayoutMetrics"), height)
+        params.update(captureBeyondViewport=True, clip={"x": 0, "y": 0, "width": width, "height": shot_height, "scale": 1})
+    data = base64.b64decode(tools.call("Page.captureScreenshot", timeout=120, **params)["data"])
+    png_size(data)
+    out.write_bytes(data)
 
 
 def load_json(path: Path) -> dict[str, Any] | None:
@@ -302,6 +498,8 @@ def cmd_capture(args: argparse.Namespace) -> int:
     base_url = args.base_url or (existing or {}).get("base_url", "")
     if not args.route:
         raise ReviewError("give at least one --route")
+    if args.wait < 0:
+        raise ReviewError("--wait cannot be negative")
     chrome = find_chrome()
 
     targets: list[tuple[str, str]] = []
@@ -323,15 +521,17 @@ def cmd_capture(args: argparse.Namespace) -> int:
 
     # Shoot everything into a staging folder first, so a failed page leaves the review untouched.
     captured: list[dict[str, Any]] = []
-    with tempfile.TemporaryDirectory(prefix="shots-", dir=out_dir) as staging:
+    with tempfile.TemporaryDirectory(prefix="shots-", dir=out_dir) as staging, Chrome(chrome) as browser:
+        tools = browser.page()
         for route, url in targets:
             page_id = page_id_for(route)
             image = f"{page_id}.png"
             print(f"capture {url} -> {image}", file=sys.stderr)
             shot = Path(staging) / image
-            screenshot(chrome, url, shot, size, args.wait)
+            screenshot(tools, url, shot, size, args.wait, args.full_page)
             width, height = png_size(shot.read_bytes())
             captured.append({"id": page_id, "name": route, "url": url, "image": image, "width": width, "height": height})
+        tools.ws.close()
         doc = merge_pages(existing, captured, base_url, size)
         for page in captured:
             (Path(staging) / page["image"]).replace(out_dir / page["image"])
@@ -491,7 +691,8 @@ def build_parser() -> argparse.ArgumentParser:
     cap.add_argument("--base-url", help="app origin, e.g. http://localhost:3000 (kept in pages.json)")
     cap.add_argument("--route", action="append", help="route or full URL; repeat for each page")
     cap.add_argument("--size", default="1440x900", help="viewport WIDTHxHEIGHT (default 1440x900)")
-    cap.add_argument("--wait", type=int, default=3000, help="ms of page time before the shot (default 3000)")
+    cap.add_argument("--wait", type=int, default=1500, help="ms to wait after the page loads, before the shot (default 1500)")
+    cap.add_argument("--full-page", action="store_true", help=f"shoot the whole page height (up to {MAX_FULL_HEIGHT}px), not just the viewport")
     cap.set_defaults(func=cmd_capture)
 
     srv = sub.add_parser("serve", help="open the annotator and wait for Done")

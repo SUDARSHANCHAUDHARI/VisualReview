@@ -60,7 +60,7 @@ Options: `--size 390x844` for a mobile viewport, `--full-page` to shoot the whol
 
 ### Feedback format
 
-`feedback.json` lists only pages that have marks; the rest are named in `untouched_pages`. Each annotation has `n`, `type` (`point`, `box` or `move`), `rect` (and `to` for `move`) in screenshot pixels, and `comment`. A reviewed page with marks also gets `<id>.annotated.png` with the numbered marks drawn on (`annotated_image` is `null` for a page with only a page comment).
+`feedback.json` lists only pages that have marks; the rest are named in `untouched_pages`. Each annotation has `n`, `type` (`point`, `box` or `move`), `rect` (and `to` for `move`) in screenshot pixels, and `comment`. When capture could map the page, each mark also gets `targets`: up to 3 page elements under it, best first (`selector`, `tag`, `text`, `rect`), from the `<id>.elements.json` map capture writes beside each shot. Targets are a best guess from box overlap and selectors are not always unique. A reviewed page with marks also gets `<id>.annotated.png` with the numbered marks drawn on (`annotated_image` is `null` for a page with only a page comment).
 
 ## Requirements
 

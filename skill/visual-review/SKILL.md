@@ -6,7 +6,7 @@ description: Visual review loop for a web app. Screenshot its pages, let the use
 # Visual review loop
 
 Tool: `visual_review.py` in the VisualReview repo (stdlib Python, needs Chrome).
-Set `VR` to its full path, e.g. `~/SUDARSHAN_CODE/sudarshan_repos/Tools/VisualReview/visual_review.py`.
+Set `VR` to its full path, e.g. `~/VisualReview/visual_review.py`.
 
 ## 1. Capture
 
